@@ -233,7 +233,8 @@ async def _inspect_page_cart(page: Any) -> dict[str, Any] | None:
 
 
 async def read_magento_cart_over_cdp(cdp_url: str, target_url: str) -> dict[str, Any]:
-    async with async_playwright() as pw:
+    pw = await async_playwright().start()
+    try:
         browser = await pw.chromium.connect_over_cdp(cdp_url)
         try:
             matching_pages = []
@@ -273,10 +274,16 @@ async def read_magento_cart_over_cdp(cdp_url: str, target_url: str) -> dict[str,
                 await browser.close()
             except Exception:
                 pass
+    finally:
+        try:
+            await pw.stop()
+        except Exception:
+            pass
 
 
 async def detect_cloudflare_and_platform(cdp_url: str, target_url: str) -> tuple[bool, str | None, str]:
-    async with async_playwright() as pw:
+    pw = await async_playwright().start()
+    try:
         browser = await pw.chromium.connect_over_cdp(cdp_url)
         try:
             target_page = None
@@ -384,6 +391,11 @@ async def detect_cloudflare_and_platform(cdp_url: str, target_url: str) -> tuple
                 await browser.close()
             except Exception:
                 pass
+    finally:
+        try:
+            await pw.stop()
+        except Exception:
+            pass
 
 
 async def capture_checkout_screenshot(
@@ -396,7 +408,8 @@ async def capture_checkout_screenshot(
     host = urlparse(target_url).hostname or f"site_{index}"
     out_path = screenshot_dir / f"{index:02d}_{sanitize_filename_part(host)}.png"
 
-    async with async_playwright() as pw:
+    pw = await async_playwright().start()
+    try:
         browser = await pw.chromium.connect_over_cdp(cdp_url)
         try:
             candidates = []
@@ -439,6 +452,11 @@ async def capture_checkout_screenshot(
                 await browser.close()
             except Exception:
                 pass
+    finally:
+        try:
+            await pw.stop()
+        except Exception:
+            pass
 
 
 def build_task_prompt(target_url: str) -> str:
@@ -495,6 +513,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--headless", action="store_true", default=os.getenv("MAGENTO_HEADLESS", "0") == "1")
     parser.add_argument("--proxy", default=os.getenv("MAGENTO_PROXY", ""))
     parser.add_argument("--user-agent", default=os.getenv("MAGENTO_USER_AGENT", ""))
+    parser.add_argument("--viewport-width", type=int, default=int(os.getenv("MAGENTO_VIEWPORT_WIDTH", "1280")))
+    parser.add_argument("--viewport-height", type=int, default=int(os.getenv("MAGENTO_VIEWPORT_HEIGHT", "800")))
     parser.add_argument("--cookies", default=os.getenv("MAGENTO_COOKIES", ""))
     parser.add_argument("--stealth-js", dest="stealth_js", action="store_true", default=default_stealth)
     parser.add_argument("--no-stealth-js", dest="stealth_js", action="store_false")
@@ -536,130 +556,135 @@ async def run_pipeline(args: argparse.Namespace) -> list[dict[str, Any]]:
 
     results: list[dict[str, Any]] = []
 
-    async with async_playwright() as pw:
-        launch_kwargs: dict[str, Any] = {
-            "user_data_dir": user_data_dir,
-            "headless": args.headless,
-            "args": [
-                f"--remote-debugging-port={args.cdp_port}",
-                "--remote-allow-origins=*",
-            ],
-        }
-        if args.channel:
-            launch_kwargs["channel"] = args.channel
-        if args.executable_path:
-            launch_kwargs["executable_path"] = args.executable_path
-        if args.proxy:
-            launch_kwargs["proxy"] = {"server": args.proxy}
-        if args.user_agent:
-            launch_kwargs["user_agent"] = args.user_agent
+    pw = await async_playwright().start()
+    launch_kwargs: dict[str, Any] = {
+        "user_data_dir": user_data_dir,
+        "headless": args.headless,
+        "viewport": {"width": args.viewport_width, "height": args.viewport_height},
+        "args": [
+            f"--remote-debugging-port={args.cdp_port}",
+            "--remote-allow-origins=*",
+        ],
+    }
+    if args.channel:
+        launch_kwargs["channel"] = args.channel
+    if args.executable_path:
+        launch_kwargs["executable_path"] = args.executable_path
+    if args.proxy:
+        launch_kwargs["proxy"] = {"server": args.proxy}
+    if args.user_agent:
+        launch_kwargs["user_agent"] = args.user_agent
 
-        context = await pw.chromium.launch_persistent_context(**launch_kwargs)
-        bu_browser: Browser | None = None
+    context = await pw.chromium.launch_persistent_context(**launch_kwargs)
+    bu_browser: Browser | None = None
 
-        try:
-            if args.stealth_js:
-                await context.add_init_script(
-                    """
-                    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-                    Object.defineProperty(navigator, 'languages', { get: () => ['de-DE', 'de', 'en-US', 'en'] });
-                    Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
-                    """
-                )
+    try:
+        if args.stealth_js:
+            await context.add_init_script(
+                """
+                Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+                Object.defineProperty(navigator, 'languages', { get: () => ['de-DE', 'de', 'en-US', 'en'] });
+                Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
+                """
+            )
 
-            if args.cookies:
-                cookies_path = Path(args.cookies)
-                if cookies_path.exists():
-                    loaded_cookies = json.loads(cookies_path.read_text(encoding="utf-8"))
-                    if isinstance(loaded_cookies, list) and loaded_cookies:
-                        await context.add_cookies(loaded_cookies)
+        if args.cookies:
+            cookies_path = Path(args.cookies)
+            if cookies_path.exists():
+                loaded_cookies = json.loads(cookies_path.read_text(encoding="utf-8"))
+                if isinstance(loaded_cookies, list) and loaded_cookies:
+                    await context.add_cookies(loaded_cookies)
 
-            await wait_for_cdp(args.cdp_port)
-            bu_browser = Browser(cdp_url=cdp_url, keep_alive=True)
+        await wait_for_cdp(args.cdp_port)
+        bu_browser = Browser(cdp_url=cdp_url, keep_alive=True)
 
-            for idx, url in enumerate(urls, start=1):
-                CURRENT_TARGET_URL = url
-                entry: dict[str, Any] = {
-                    "url": url,
-                    "platform": None,
-                    "cloudflare": False,
-                    "cloudflare_markers": "",
-                    "status": "error",
-                    "agent_success": False,
-                    "error": None,
-                    "final_result": None,
-                    "cart": None,
-                    "screenshot": None,
-                }
+        for idx, url in enumerate(urls, start=1):
+            CURRENT_TARGET_URL = url
+            entry: dict[str, Any] = {
+                "url": url,
+                "platform": None,
+                "cloudflare": False,
+                "cloudflare_markers": "",
+                "status": "error",
+                "agent_success": False,
+                "error": None,
+                "final_result": None,
+                "cart": None,
+                "screenshot": None,
+            }
 
-                try:
-                    page = context.pages[0] if context.pages else await context.new_page()
-                    await page.goto(url, wait_until="domcontentloaded", timeout=30000)
-
-                    agent = Agent(
-                        task=build_task_prompt(url),
-                        llm=llm,
-                        browser=bu_browser,
-                        tools=tools,
-                    )
-                    agent_res = await agent.run(max_steps=args.max_steps, timeout=args.timeout)
-
-                    final_text = None
-                    try:
-                        final_text = agent_res.final_result()
-                    except Exception:
-                        final_text = str(agent_res)
-
-                    entry["final_result"] = final_text
-                    entry["agent_success"] = bool(getattr(agent_res, "success", False))
-                    if getattr(agent_res, "error", None):
-                        entry["error"] = str(agent_res.error)
-
-                    is_cf, platform, cf_markers = await detect_cloudflare_and_platform(cdp_url, url)
-                    entry["cloudflare"] = is_cf
-                    entry["cloudflare_markers"] = cf_markers
-                    entry["platform"] = platform
-
-                    cart_truth = await read_magento_cart_over_cdp(cdp_url, url)
-                    entry["cart"] = cart_truth
-
-                    if is_cf:
-                        entry["status"] = "blocked_cloudflare"
-                    elif platform and platform.lower() not in ("magento", "unknown"):
-                        entry["status"] = "platform_mismatch"
-                    elif cart_truth.get("in_cart"):
-                        screenshot_path = await capture_checkout_screenshot(
-                            cdp_url=cdp_url,
-                            target_url=url,
-                            screenshot_dir=Path(args.screenshot_dir),
-                            index=idx,
-                        )
-                        entry["screenshot"] = screenshot_path
-                        entry["status"] = "success"
-                    else:
-                        entry["status"] = "cart_not_verified"
-
-                except Exception as exc:
-                    entry["status"] = "error"
-                    entry["error"] = str(exc)
-
-                results.append(entry)
-
-                if entry["status"] == "success" and args.stop_on_success:
-                    break
-
-        finally:
-            if bu_browser is not None:
-                try:
-                    await bu_browser.stop()
-                except Exception:
-                    pass
             try:
-                await context.close()
+                page = context.pages[0] if context.pages else await context.new_page()
+                await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+
+                agent = Agent(
+                    task=build_task_prompt(url),
+                    llm=llm,
+                    browser=bu_browser,
+                    tools=tools,
+                )
+                agent_res = await agent.run(max_steps=args.max_steps, timeout=args.timeout)
+
+                final_text = None
+                try:
+                    final_text = agent_res.final_result()
+                except Exception:
+                    final_text = str(agent_res)
+
+                entry["final_result"] = final_text
+                entry["agent_success"] = bool(getattr(agent_res, "success", False))
+                if getattr(agent_res, "error", None):
+                    entry["error"] = str(agent_res.error)
+
+                is_cf, platform, cf_markers = await detect_cloudflare_and_platform(cdp_url, url)
+                entry["cloudflare"] = is_cf
+                entry["cloudflare_markers"] = cf_markers
+                entry["platform"] = platform
+
+                cart_truth = await read_magento_cart_over_cdp(cdp_url, url)
+                entry["cart"] = cart_truth
+
+                if is_cf:
+                    entry["status"] = "blocked_cloudflare"
+                elif platform and platform.lower() not in ("magento", "unknown"):
+                    entry["status"] = "platform_mismatch"
+                elif cart_truth.get("in_cart"):
+                    screenshot_path = await capture_checkout_screenshot(
+                        cdp_url=cdp_url,
+                        target_url=url,
+                        screenshot_dir=Path(args.screenshot_dir),
+                        index=idx,
+                    )
+                    entry["screenshot"] = screenshot_path
+                    entry["status"] = "success"
+                else:
+                    entry["status"] = "cart_not_verified"
+
+            except Exception as exc:
+                entry["status"] = "error"
+                entry["error"] = str(exc)
+
+            results.append(entry)
+
+            if entry["status"] == "success" and args.stop_on_success:
+                break
+
+    finally:
+        if bu_browser is not None:
+            try:
+                await bu_browser.stop()
             except Exception:
                 pass
-            if temp_dir and Path(temp_dir).exists():
-                shutil.rmtree(temp_dir, ignore_errors=True)
+        try:
+            await context.close()
+        except Exception:
+            pass
+        try:
+            await pw.stop()
+        except Exception:
+            pass
+        if temp_dir and Path(temp_dir).exists():
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
     output_path = Path(args.output)
     output_path.write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
