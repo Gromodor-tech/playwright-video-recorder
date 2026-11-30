@@ -1,3 +1,5 @@
+"""Magento Cart & Checkout Automation Agent (Browser-Use + Playwright + DeepSeek)."""
+
 import argparse
 import asyncio
 import json
@@ -103,8 +105,6 @@ def build_llm(provider: str, model: str, api_key: str | None) -> Any:
             os.environ["DEEPSEEK_API_KEY"] = key
         model_name = model or os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
         formatted = model_name if ":" in model_name else f"deepseek:{model_name}"
-        # В browser-use 1.0.6 передача строки вида "deepseek:<model>" маршрутизируется
-        # через провайдер, корректно обрабатывающий thinking mode и tool_choice.
         return formatted
 
     if chosen == "openai":
@@ -316,12 +316,24 @@ async def detect_cloudflare_and_platform(cdp_url: str, target_url: str) -> tuple
                             const bodyText = (document.body && document.body.innerText) || '';
                             const lowerText = bodyText.toLowerCase();
 
+                            let hasShopifyStorage = false;
+                            try {
+                                for (let i = 0; i < localStorage.length; i++) {
+                                    const k = (localStorage.key(i) || '').toLowerCase();
+                                    if (k.startsWith('shopify:')) {
+                                        hasShopifyStorage = true;
+                                        break;
+                                    }
+                                }
+                            } catch (_err) {}
+
                             const hasChallengeEl = Boolean(
                                 document.querySelector('#challenge-form, #challenge-running, .cf-browser-verification')
                             );
+                            const hasCf403Text = lowerText.includes('403 forbidden') && lowerText.includes('cloudflare');
 
                             let platform = 'unknown';
-                            if (window.Shopify || lowerHtml.includes('/cart.js') || lowerHtml.includes('powered by shopify')) {
+                            if (window.Shopify || hasShopifyStorage || lowerHtml.includes('/cart.js') || lowerHtml.includes('powered by shopify')) {
                                 platform = 'Shopify';
                             } else if (window.shopware || lowerHtml.includes('shopware')) {
                                 platform = 'Shopware';
@@ -340,6 +352,7 @@ async def detect_cloudflare_and_platform(cdp_url: str, target_url: str) -> tuple
 
                             return {
                                 hasChallengeEl,
+                                hasCf403Text,
                                 hasJustAMomentText: lowerText.includes('just a moment...') || lowerText.includes('attention required'),
                                 platform,
                             };
@@ -357,6 +370,8 @@ async def detect_cloudflare_and_platform(cdp_url: str, target_url: str) -> tuple
                 cf_markers.append(f"cookies:{','.join(cf_cookies)}")
             if signals.get("hasChallengeEl"):
                 cf_markers.append("challenge_element")
+            if signals.get("hasCf403Text"):
+                cf_markers.append("http_403_cloudflare")
 
             is_cf = len(cf_markers) > 0
             detected_platform = signals.get("platform") or "unknown"
@@ -452,7 +467,7 @@ def build_task_prompt(target_url: str) -> str:
 5. Checkout:
    - Once the item is in the cart, open the cart and proceed to checkout ("Proceed to Checkout" / "Zur Kasse" / "Checkout" / "Kasse").
    - Navigate to the step that shows the delivery / shipping address form (email, name, street, ZIP, city, country, phone).
-   - DO NOT fill in the shipping/address form fields. Scroll the address form into view, leave the browser on that page, and finish with a clear summary.
+   - CRITICAL: DO NOT type or fill any data into the shipping/address form fields (leave email, name, street, ZIP, city, phone empty). Scroll the address form into view, leave the browser on that page, and finish with a clear summary.
 """
 
 
@@ -464,6 +479,8 @@ def parse_args() -> argparse.Namespace:
         load_dotenv(pre_args.env_file)
     else:
         load_dotenv()
+
+    default_stealth = os.getenv("MAGENTO_STEALTH_JS", "1") == "1"
 
     parser = argparse.ArgumentParser(description="Magento cart & checkout agent over CDP")
     parser.add_argument("--env-file", default=pre_args.env_file)
@@ -479,7 +496,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--proxy", default=os.getenv("MAGENTO_PROXY", ""))
     parser.add_argument("--user-agent", default=os.getenv("MAGENTO_USER_AGENT", ""))
     parser.add_argument("--cookies", default=os.getenv("MAGENTO_COOKIES", ""))
-    parser.add_argument("--no-stealth-js", action="store_true", default=False)
+    parser.add_argument("--stealth-js", dest="stealth_js", action="store_true", default=default_stealth)
+    parser.add_argument("--no-stealth-js", dest="stealth_js", action="store_false")
     parser.add_argument("--max-steps", type=int, default=int(os.getenv("MAGENTO_MAX_STEPS", "35")))
     parser.add_argument("--timeout", type=int, default=int(os.getenv("MAGENTO_TIMEOUT", "240")))
     parser.add_argument("--stop-on-success", action="store_true", default=False)
@@ -540,7 +558,7 @@ async def run_pipeline(args: argparse.Namespace) -> list[dict[str, Any]]:
         bu_browser: Browser | None = None
 
         try:
-            if not args.no_stealth_js:
+            if args.stealth_js:
                 await context.add_init_script(
                     """
                     Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
