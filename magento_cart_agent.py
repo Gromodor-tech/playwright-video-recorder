@@ -26,6 +26,8 @@ except ImportError as exc:
 
 # Глобальное состояние текущего URL для изоляции чтения localStorage по домену
 CURRENT_TARGET_URL: str = ""
+# Маркеры HTTP 403 + Server: cloudflare по хосту
+CF_403_HEADER_HOSTS: set[str] = set()
 
 
 def normalize_url(url: str) -> str:
@@ -47,17 +49,57 @@ def load_urls(urls_path: Path) -> list[str]:
     return urls
 
 
+def normalized_host(url_or_host: str) -> str:
+    raw = url_or_host.strip().lower()
+    if "://" in raw:
+        raw = urlparse(raw).hostname or ""
+    else:
+        raw = raw.split("/")[0].split(":")[0]
+    return raw.removeprefix("www.")
+
+
 def host_matches(page_url: str, target_url: str) -> bool:
     if not page_url or page_url.startswith(("about:", "chrome:", "devtools:", "data:", "blob:")):
         return False
     try:
-        p_host = (urlparse(page_url).hostname or "").lower().removeprefix("www.")
-        t_host = (urlparse(target_url).hostname or "").lower().removeprefix("www.")
+        p_host = normalized_host(page_url)
+        t_host = normalized_host(target_url)
         if not p_host or not t_host:
             return False
         return p_host == t_host or p_host.endswith(f".{t_host}") or t_host.endswith(f".{p_host}")
     except Exception:
         return False
+
+
+def _attach_response_monitor(page: Any) -> None:
+    def _on_response(response: Any) -> None:
+        try:
+            status = getattr(response, "status", None)
+            if status == 403:
+                headers = getattr(response, "headers", {}) or {}
+                server_val = str(headers.get("server", "")).lower()
+                if "cloudflare" in server_val:
+                    resp_url = getattr(response, "url", "") or ""
+                    h = normalized_host(resp_url)
+                    if h:
+                        CF_403_HEADER_HOSTS.add(h)
+        except Exception:
+            pass
+
+    try:
+        page.on("response", _on_response)
+    except Exception:
+        pass
+
+
+def _has_cf_403_header(target_url: str) -> bool:
+    t_host = normalized_host(target_url)
+    if not t_host:
+        return False
+    for h in CF_403_HEADER_HOSTS:
+        if h == t_host or h.endswith(f".{t_host}") or t_host.endswith(f".{h}"):
+            return True
+    return False
 
 
 def sanitize_filename_part(value: str) -> str:
@@ -282,6 +324,8 @@ async def read_magento_cart_over_cdp(cdp_url: str, target_url: str) -> dict[str,
 
 
 async def detect_cloudflare_and_platform(cdp_url: str, target_url: str) -> tuple[bool, str | None, str]:
+    cf_403_header = _has_cf_403_header(target_url)
+
     pw = await async_playwright().start()
     try:
         browser = await pw.chromium.connect_over_cdp(cdp_url)
@@ -295,8 +339,13 @@ async def detect_cloudflare_and_platform(cdp_url: str, target_url: str) -> tuple
                 if target_page:
                     break
 
+            cf_markers: list[str] = []
+            if cf_403_header:
+                cf_markers.append("http_403_server_cloudflare")
+
             if target_page is None:
-                return False, None, "no_page"
+                is_cf = len(cf_markers) > 0
+                return is_cf, ("Cloudflare-protected" if is_cf else None), ";".join(cf_markers) or "no_page"
 
             title = ""
             try:
@@ -370,7 +419,6 @@ async def detect_cloudflare_and_platform(cdp_url: str, target_url: str) -> tuple
             except Exception:
                 signals = {}
 
-            cf_markers: list[str] = []
             if "just a moment" in title.lower() or "attention required" in title.lower() or signals.get("hasJustAMomentText"):
                 cf_markers.append("challenge_title_or_text")
             if cf_cookies:
@@ -579,6 +627,10 @@ async def run_pipeline(args: argparse.Namespace) -> list[dict[str, Any]]:
     bu_browser: Browser | None = None
 
     try:
+        for existing_page in context.pages:
+            _attach_response_monitor(existing_page)
+        context.on("page", _attach_response_monitor)
+
         if args.stealth_js:
             await context.add_init_script(
                 """
@@ -615,6 +667,7 @@ async def run_pipeline(args: argparse.Namespace) -> list[dict[str, Any]]:
 
             try:
                 page = context.pages[0] if context.pages else await context.new_page()
+                _attach_response_monitor(page)
                 await page.goto(url, wait_until="domcontentloaded", timeout=30000)
 
                 agent = Agent(
