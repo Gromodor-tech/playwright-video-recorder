@@ -1,4 +1,17 @@
-"""Magento Cart & Checkout Automation Agent (Browser-Use + Playwright + DeepSeek)."""
+"""Magento Cart & Checkout Automation Agent (Browser-Use + Playwright + DeepSeek).
+
+For every URL in a text file the script launches its own Playwright Chromium (exposed over CDP),
+connects a Browser-Use agent to that same browser, lets the agent add a product to the cart and reach
+the checkout address form, then independently re-reads the cart (ground truth) and screenshots the form.
+
+Quick start:
+    pip install -r requirements.txt
+    python -m playwright install chromium      # or use --channel chrome|msedge
+    cp .env.example .env                       # put DEEPSEEK_API_KEY into .env
+    python magento_cart_agent.py --urls urls.txt
+
+See README.md for all options.
+"""
 
 import argparse
 import asyncio
@@ -9,6 +22,7 @@ import shutil
 import tempfile
 import urllib.error
 import urllib.request
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -24,10 +38,40 @@ except ImportError as exc:
     ) from exc
 
 
-# Глобальное состояние текущего URL для изоляции чтения localStorage по домену
+# Current target URL; the cart tool reads localStorage only from pages of this host.
 CURRENT_TARGET_URL: str = ""
-# Маркеры HTTP 403 + Server: cloudflare по хосту
+# Hosts that answered a *document* navigation with HTTP 403 and "Server: cloudflare".
+# Cleared before every URL.
 CF_403_HEADER_HOSTS: set[str] = set()
+# Extra hosts that belong to the current site, e.g. where the start URL redirected to
+# (shop.de -> shop.com). Cleared before every URL.
+ALIAS_HOSTS: set[str] = set()
+# URL fragments that identify a checkout page (screenshot target).
+CHECKOUT_KEYWORDS = ("checkout", "onepage", "kasse", "cassa", "caisse", "afrekenen", "bestell")
+# Pages that already have the response monitor attached (avoid duplicate handlers).
+_MONITORED_PAGES: set[int] = set()
+
+# Navigation errors where running the agent makes no sense (site unreachable).
+FATAL_NAV_ERRORS = (
+    "ERR_NAME_NOT_RESOLVED",
+    "ERR_CONNECTION_REFUSED",
+    "ERR_ADDRESS_UNREACHABLE",
+    "ERR_INTERNET_DISCONNECTED",
+    "ERR_CERT",
+    "ERR_SSL",
+)
+
+# Cloudflare challenge page titles in the languages the browser may be set to.
+CHALLENGE_TITLES = (
+    "just a moment",
+    "attention required",
+    "einen moment",
+    "un instant",
+    "один момент",
+    "un momento",
+)
+
+PLATFORM_UNKNOWN = (None, "", "unknown", "Cloudflare-protected")
 
 
 def normalize_url(url: str) -> str:
@@ -58,6 +102,19 @@ def normalized_host(url_or_host: str) -> str:
     return raw.removeprefix("www.")
 
 
+def _hosts_related(a: str, b: str) -> bool:
+    return bool(a) and bool(b) and (a == b or a.endswith(f".{b}") or b.endswith(f".{a}"))
+
+
+def register_alias(url: str) -> None:
+    """Remember the host a page really ended up on (handles redirects to another domain)."""
+    if not url or "://" not in url or url.startswith(("chrome:", "devtools:", "data:", "blob:")):
+        return
+    host = normalized_host(url)
+    if host:
+        ALIAS_HOSTS.add(host)
+
+
 def host_matches(page_url: str, target_url: str) -> bool:
     if not page_url or page_url.startswith(("about:", "chrome:", "devtools:", "data:", "blob:")):
         return False
@@ -66,23 +123,32 @@ def host_matches(page_url: str, target_url: str) -> bool:
         t_host = normalized_host(target_url)
         if not p_host or not t_host:
             return False
-        return p_host == t_host or p_host.endswith(f".{t_host}") or t_host.endswith(f".{p_host}")
+        if _hosts_related(p_host, t_host):
+            return True
+        return any(_hosts_related(p_host, alias) for alias in ALIAS_HOSTS)
     except Exception:
         return False
 
 
 def _attach_response_monitor(page: Any) -> None:
+    """Remember hosts whose *document* response was a Cloudflare 403 (once per page)."""
+    if id(page) in _MONITORED_PAGES:
+        return
+    _MONITORED_PAGES.add(id(page))
+
     def _on_response(response: Any) -> None:
         try:
-            status = getattr(response, "status", None)
-            if status == 403:
-                headers = getattr(response, "headers", {}) or {}
-                server_val = str(headers.get("server", "")).lower()
-                if "cloudflare" in server_val:
-                    resp_url = getattr(response, "url", "") or ""
-                    h = normalized_host(resp_url)
-                    if h:
-                        CF_403_HEADER_HOSTS.add(h)
+            if getattr(response, "status", None) != 403:
+                return
+            request = getattr(response, "request", None)
+            # Only the page itself counts; blocked images/trackers/APIs are not a blocked site.
+            if request is None or getattr(request, "resource_type", "") != "document":
+                return
+            headers = getattr(response, "headers", {}) or {}
+            if "cloudflare" in str(headers.get("server", "")).lower():
+                host = normalized_host(getattr(response, "url", "") or "")
+                if host:
+                    CF_403_HEADER_HOSTS.add(host)
         except Exception:
             pass
 
@@ -93,13 +159,8 @@ def _attach_response_monitor(page: Any) -> None:
 
 
 def _has_cf_403_header(target_url: str) -> bool:
-    t_host = normalized_host(target_url)
-    if not t_host:
-        return False
-    for h in CF_403_HEADER_HOSTS:
-        if h == t_host or h.endswith(f".{t_host}") or t_host.endswith(f".{h}"):
-            return True
-    return False
+    hosts = {normalized_host(target_url)} | ALIAS_HOSTS
+    return any(_hosts_related(h, t) for h in CF_403_HEADER_HOSTS for t in hosts)
 
 
 def sanitize_filename_part(value: str) -> str:
@@ -143,11 +204,15 @@ def build_llm(provider: str, model: str, api_key: str | None) -> Any:
 
     if chosen == "deepseek":
         key = api_key or os.getenv("DEEPSEEK_API_KEY")
-        if key:
-            os.environ["DEEPSEEK_API_KEY"] = key
-        model_name = model or os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
-        formatted = model_name if ":" in model_name else f"deepseek:{model_name}"
-        return formatted
+        if not key:
+            raise RuntimeError(
+                "DEEPSEEK_API_KEY is not set. Put it into .env (see .env.example) or pass --api-key."
+            )
+        os.environ["DEEPSEEK_API_KEY"] = key
+        model_name = model or os.getenv("DEEPSEEK_MODEL", "deepseek-flash")
+        # The "deepseek:<model>" string routes through pydantic-ai's DeepSeek provider, which
+        # handles thinking mode (it rejects a forced tool_choice) correctly.
+        return model_name if ":" in model_name else f"deepseek:{model_name}"
 
     if chosen == "openai":
         if api_key:
@@ -167,150 +232,14 @@ def build_llm(provider: str, model: str, api_key: str | None) -> Any:
     raise ValueError(f"Unsupported LLM provider: {provider}")
 
 
-async def _inspect_page_cart(page: Any) -> dict[str, Any] | None:
-    try:
-        raw_data = await asyncio.wait_for(
-            page.evaluate(
-                """() => {
-                    let cacheFound = false;
-                    let cart = null;
-                    try {
-                        const raw = localStorage.getItem('mage-cache-storage');
-                        if (raw != null) {
-                            cacheFound = true;
-                            const data = JSON.parse(raw);
-                            if (data && typeof data === 'object' && data.cart && typeof data.cart === 'object') {
-                                cart = data.cart;
-                            }
-                        }
-                    } catch (_err) {}
-
-                    let domHintCount = 0;
-                    try {
-                        const qtyInputs = Array.from(document.querySelectorAll(
-                            'form[action*="checkout/cart"] input[name*="qty"], .cart.table-wrapper input.qty, table#shopping-cart-table input.qty'
-                        ));
-                        for (const inp of qtyInputs) {
-                            const val = parseFloat((inp.value || '').replace(',', '.'));
-                            if (!Number.isNaN(val) && val > 0) {
-                                domHintCount += val;
-                            }
-                        }
-                        if (domHintCount === 0) {
-                            const counter = document.querySelector('.minicart-wrapper .counter-number:not(.empty), .header .counter-number:not(.empty)');
-                            if (counter) {
-                                const cVal = parseInt((counter.textContent || '').trim(), 10);
-                                if (!Number.isNaN(cVal) && cVal > 0) {
-                                    domHintCount = cVal;
-                                }
-                            }
-                        }
-                    } catch (_err) {}
-
-                    return {
-                        cacheFound,
-                        cart,
-                        domHintCount,
-                        url: window.location.href || ''
-                    };
-                }"""
-            ),
-            timeout=5.0,
-        )
-    except Exception:
-        return None
-
-    if not isinstance(raw_data, dict):
-        return None
-
-    cart = raw_data.get("cart")
-    if isinstance(cart, dict):
-        raw_summary = cart.get("summary_count")
-        try:
-            summary_count = int(float(raw_summary)) if raw_summary is not None else 0
-        except (ValueError, TypeError):
-            summary_count = 0
-
-        items = cart.get("items")
-        if isinstance(items, list):
-            items_count = len(items)
-        else:
-            try:
-                items_count = int(float(cart.get("items_count") or 0))
-            except (ValueError, TypeError):
-                items_count = 0
-
-        subtotal = cart.get("subtotalAmount")
-        if isinstance(subtotal, dict):
-            subtotal_amount = subtotal.get("value") if subtotal.get("value") is not None else subtotal.get("amount")
-        else:
-            subtotal_amount = subtotal
-
-        in_cart = summary_count > 0 or items_count > 0
-        if not in_cart and int(raw_data.get("domHintCount") or 0) > 0:
-            summary_count = int(raw_data.get("domHintCount") or 0)
-            items_count = max(items_count, 1)
-            in_cart = True
-
-        return {
-            "found": True,
-            "in_cart": in_cart,
-            "summary_count": summary_count,
-            "items_count": items_count,
-            "subtotal_amount": subtotal_amount,
-        }
-
-    dom_hint = int(raw_data.get("domHintCount") or 0)
-    if dom_hint > 0:
-        return {
-            "found": bool(raw_data.get("cacheFound")),
-            "in_cart": True,
-            "summary_count": dom_hint,
-            "items_count": 1,
-            "subtotal_amount": None,
-            "source": "dom_fallback",
-        }
-
-    return None
-
-
-async def read_magento_cart_over_cdp(cdp_url: str, target_url: str) -> dict[str, Any]:
+@asynccontextmanager
+async def cdp_browser(cdp_url: str):
+    """Connect to the shared browser over CDP. Closing only disconnects; the browser stays alive."""
     pw = await async_playwright().start()
     try:
         browser = await pw.chromium.connect_over_cdp(cdp_url)
         try:
-            matching_pages = []
-            for ctx in browser.contexts:
-                for page in ctx.pages:
-                    if not page.is_closed() and host_matches(page.url, target_url):
-                        matching_pages.append(page)
-
-            if not matching_pages:
-                return {
-                    "found": False,
-                    "in_cart": False,
-                    "summary_count": 0,
-                    "items_count": 0,
-                    "subtotal_amount": None,
-                    "reason": "no_matching_page_for_current_host",
-                }
-
-            last_result: dict[str, Any] = {
-                "found": False,
-                "in_cart": False,
-                "summary_count": 0,
-                "items_count": 0,
-                "subtotal_amount": None,
-            }
-
-            for page in reversed(matching_pages):
-                inspected = await _inspect_page_cart(page)
-                if inspected:
-                    if inspected.get("in_cart"):
-                        return inspected
-                    last_result = inspected
-
-            return last_result
+            yield browser
         finally:
             try:
                 await browser.close()
@@ -323,13 +252,116 @@ async def read_magento_cart_over_cdp(cdp_url: str, target_url: str) -> dict[str,
             pass
 
 
-async def detect_cloudflare_and_platform(cdp_url: str, target_url: str) -> tuple[bool, str | None, str]:
-    cf_403_header = _has_cf_403_header(target_url)
+def _empty_cart(reason: str, found: bool = False) -> dict[str, Any]:
+    return {
+        "found": found,
+        "in_cart": False,
+        "summary_count": 0,
+        "items_count": 0,
+        "subtotal_amount": None,
+        "reason": reason,
+    }
 
-    pw = await async_playwright().start()
+
+def normalize_cart(cache_found: bool, cart: Any) -> dict[str, Any]:
+    """Turn the raw 'mage-cache-storage' data into the small JSON the model can act on."""
+    if not cache_found:
+        return _empty_cart("mage-cache-storage_not_found")
+    if not isinstance(cart, dict):
+        return _empty_cart("no_cart_object_in_mage-cache-storage", found=True)
+
     try:
-        browser = await pw.chromium.connect_over_cdp(cdp_url)
+        raw_summary = cart.get("summary_count")
+        summary_count = int(float(raw_summary)) if raw_summary is not None else 0
+    except (ValueError, TypeError):
+        summary_count = 0
+
+    items = cart.get("items")
+    if isinstance(items, list):
+        items_count = len(items)
+    else:
         try:
+            items_count = int(float(cart.get("items_count") or 0))
+        except (ValueError, TypeError):
+            items_count = 0
+
+    subtotal = cart.get("subtotalAmount")
+    if isinstance(subtotal, dict):
+        subtotal = subtotal.get("value") if subtotal.get("value") is not None else subtotal.get("amount")
+
+    return {
+        "found": True,
+        "in_cart": summary_count > 0 or items_count > 0,
+        "summary_count": summary_count,
+        "items_count": items_count,
+        "subtotal_amount": subtotal,
+    }
+
+
+async def _inspect_page_cart(page: Any) -> dict[str, Any] | None:
+    try:
+        raw = await asyncio.wait_for(
+            page.evaluate(
+                """() => {
+                    const raw = localStorage.getItem('mage-cache-storage');
+                    if (raw == null) return { found: false };
+                    let data = null;
+                    try { data = JSON.parse(raw); } catch (_e) {}
+                    return { found: true, cart: (data && data.cart) ? data.cart : null };
+                }"""
+            ),
+            timeout=5.0,
+        )
+    except Exception:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    return normalize_cart(bool(raw.get("found")), raw.get("cart"))
+
+
+async def read_magento_cart_over_cdp(cdp_url: str, target_url: str) -> dict[str, Any]:
+    """Read the cart from tabs of the target host only (stale tabs of other sites are ignored)."""
+    try:
+        async with cdp_browser(cdp_url) as browser:
+            pages = [
+                page
+                for ctx in browser.contexts
+                for page in ctx.pages
+                if not page.is_closed() and host_matches(page.url, target_url)
+            ]
+            if not pages:
+                return _empty_cart("no_matching_page_for_current_host")
+
+            best: dict[str, Any] | None = None
+            for page in reversed(pages):
+                inspected = await _inspect_page_cart(page)
+                if inspected is None:
+                    continue
+                if inspected["in_cart"]:
+                    return inspected
+                if best is None or (inspected["found"] and not best["found"]):
+                    best = inspected
+            return best or _empty_cart("evaluate_failed")
+    except Exception as exc:
+        return _empty_cart(f"cdp_error: {exc}")
+
+
+async def detect_cloudflare_and_platform(cdp_url: str, target_url: str) -> dict[str, Any]:
+    """Collect Cloudflare markers and the shop platform from the current page of the target host.
+
+    Returns {"page": [...hard markers...], "header_403": bool, "cookies": [...soft markers...],
+             "platform": str | None}.
+    Hard markers (challenge title/text/element) describe the page itself; the __cf_bm / cf_clearance
+    cookies are only a soft hint, because any site behind Cloudflare sets them.
+    """
+    result: dict[str, Any] = {
+        "page": [],
+        "header_403": _has_cf_403_header(target_url),
+        "cookies": [],
+        "platform": None,
+    }
+    try:
+        async with cdp_browser(cdp_url) as browser:
             target_page = None
             for ctx in browser.contexts:
                 for page in reversed(ctx.pages):
@@ -338,14 +370,8 @@ async def detect_cloudflare_and_platform(cdp_url: str, target_url: str) -> tuple
                         break
                 if target_page:
                     break
-
-            cf_markers: list[str] = []
-            if cf_403_header:
-                cf_markers.append("http_403_server_cloudflare")
-
             if target_page is None:
-                is_cf = len(cf_markers) > 0
-                return is_cf, ("Cloudflare-protected" if is_cf else None), ";".join(cf_markers) or "no_page"
+                return result
 
             title = ""
             try:
@@ -353,63 +379,65 @@ async def detect_cloudflare_and_platform(cdp_url: str, target_url: str) -> tuple
             except Exception:
                 pass
 
-            cookies = []
             try:
                 cookies = await asyncio.wait_for(target_page.context.cookies([target_page.url]), timeout=4.0)
+                names = {c.get("name", "") for c in cookies}
+                result["cookies"] = [n for n in ("__cf_bm", "cf_clearance") if n in names]
             except Exception:
                 pass
-
-            cookie_names = {c.get("name", "") for c in cookies}
-            cf_cookies = [n for n in ("__cf_bm", "cf_clearance") if n in cookie_names]
 
             signals: dict[str, Any] = {}
             try:
                 signals = await asyncio.wait_for(
                     target_page.evaluate(
                         """() => {
-                            const html = (document.documentElement && document.documentElement.outerHTML) || '';
-                            const lowerHtml = html.toLowerCase();
-                            const bodyText = (document.body && document.body.innerText) || '';
-                            const lowerText = bodyText.toLowerCase();
+                            const html = ((document.documentElement && document.documentElement.outerHTML) || '').toLowerCase();
+                            const text = ((document.body && document.body.innerText) || '').toLowerCase();
 
-                            let hasShopifyStorage = false;
+                            let magentoStorage = false, shopifyStorage = false;
                             try {
+                                magentoStorage = localStorage.getItem('mage-cache-storage') != null;
                                 for (let i = 0; i < localStorage.length; i++) {
-                                    const k = (localStorage.key(i) || '').toLowerCase();
-                                    if (k.startsWith('shopify:')) {
-                                        hasShopifyStorage = true;
+                                    if ((localStorage.key(i) || '').toLowerCase().startsWith('shopify:')) {
+                                        shopifyStorage = true;
                                         break;
                                     }
                                 }
-                            } catch (_err) {}
+                            } catch (_e) {}
 
-                            const hasChallengeEl = Boolean(
-                                document.querySelector('#challenge-form, #challenge-running, .cf-browser-verification')
+                            // Challenge pages are tiny; long pages that merely contain these words are normal shops.
+                            const shortPage = text.length < 3000;
+                            // Language-independent: the challenge page loads Cloudflare's own scripts.
+                            const challengeScript = shortPage && (
+                                html.includes('challenges.cloudflare.com') || html.includes('_cf_chl_opt') ||
+                                html.includes('cf-chl') || html.includes('/cdn-cgi/challenge-platform')
                             );
-                            const hasCf403Text = lowerText.includes('403 forbidden') && lowerText.includes('cloudflare');
+                            const challengeText = shortPage && (
+                                text.includes('just a moment') || text.includes('attention required') ||
+                                text.includes('checking your browser') || text.includes('verify you are human') ||
+                                text.includes('einen moment') || text.includes('un instant') ||
+                                text.includes('один момент') || text.includes('un momento')
+                            );
+
+                            const magentoStrong = magentoStorage || html.includes('x-magento-init') ||
+                                html.includes('mage-cache-storage') || html.includes('mage/cookies') ||
+                                html.includes('magento_ui') || html.includes('magento_theme');
 
                             let platform = 'unknown';
-                            if (window.Shopify || hasShopifyStorage || lowerHtml.includes('/cart.js') || lowerHtml.includes('powered by shopify')) {
-                                platform = 'Shopify';
-                            } else if (window.shopware || lowerHtml.includes('shopware')) {
-                                platform = 'Shopware';
-                            } else if (lowerHtml.includes('/wp-content/') || lowerHtml.includes('/wp-json/') || lowerHtml.includes('woocommerce')) {
-                                platform = 'WooCommerce';
-                            } else if (lowerHtml.includes('jtl-') || lowerHtml.includes('jtl-shop')) {
-                                platform = 'JTL';
-                            } else if (
-                                lowerHtml.includes('mage-cache-storage') ||
-                                lowerHtml.includes('magento_') ||
-                                lowerHtml.includes('mage/cookies') ||
-                                lowerHtml.includes('checkout/cart')
-                            ) {
-                                platform = 'Magento';
-                            }
+                            if (magentoStrong) platform = 'Magento';
+                            else if (window.Shopify || shopifyStorage || html.includes('cdn.shopify.com') || html.includes('powered by shopify')) platform = 'Shopify';
+                            else if (window.shopware || html.includes('shopware')) platform = 'Shopware';
+                            else if (html.includes('/wp-content/') || html.includes('/wp-json/') || html.includes('woocommerce')) platform = 'WooCommerce';
+                            else if (html.includes('jtl-')) platform = 'JTL';
+                            else if (html.includes('checkout/cart')) platform = 'Magento';
 
                             return {
-                                hasChallengeEl,
-                                hasCf403Text,
-                                hasJustAMomentText: lowerText.includes('just a moment...') || lowerText.includes('attention required'),
+                                hasChallengeEl: Boolean(document.querySelector(
+                                    '#challenge-form, #challenge-running, #challenge-stage, .cf-browser-verification, .cf-turnstile, iframe[src*="challenges.cloudflare.com"]'
+                                )),
+                                challengeText,
+                                challengeScript,
+                                has403Text: text.includes('403 forbidden') && text.includes('cloudflare'),
                                 platform,
                             };
                         }"""
@@ -419,31 +447,49 @@ async def detect_cloudflare_and_platform(cdp_url: str, target_url: str) -> tuple
             except Exception:
                 signals = {}
 
-            if "just a moment" in title.lower() or "attention required" in title.lower() or signals.get("hasJustAMomentText"):
-                cf_markers.append("challenge_title_or_text")
-            if cf_cookies:
-                cf_markers.append(f"cookies:{','.join(cf_cookies)}")
+            low_title = title.lower()
+            if any(t in low_title for t in CHALLENGE_TITLES):
+                result["page"].append("challenge_title")
+            if signals.get("challengeText"):
+                result["page"].append("challenge_text")
+            if signals.get("challengeScript"):
+                result["page"].append("challenge_script")
             if signals.get("hasChallengeEl"):
-                cf_markers.append("challenge_element")
-            if signals.get("hasCf403Text"):
-                cf_markers.append("http_403_cloudflare")
+                result["page"].append("challenge_element")
+            if signals.get("has403Text"):
+                result["page"].append("http_403_cloudflare_text")
+            result["platform"] = signals.get("platform") or "unknown"
+    except Exception as exc:
+        result["error"] = str(exc)
+    return result
 
-            is_cf = len(cf_markers) > 0
-            detected_platform = signals.get("platform") or "unknown"
-            if is_cf and detected_platform == "unknown":
-                detected_platform = "Cloudflare-protected"
 
-            return is_cf, detected_platform, ";".join(cf_markers)
-        finally:
-            try:
-                await browser.close()
-            except Exception:
-                pass
-    finally:
-        try:
-            await pw.stop()
-        except Exception:
-            pass
+def cloudflare_marker_string(det: dict[str, Any]) -> str:
+    markers = list(det.get("page", []))
+    if det.get("header_403"):
+        markers.append("http_403_server_cloudflare")
+    if det.get("cookies"):
+        markers.append("cookies:" + ",".join(det["cookies"]))
+    return ";".join(markers)
+
+
+def decide_cloudflare(det: dict[str, Any], in_cart: bool, agent_text: str | None) -> bool:
+    """Is the site blocked by Cloudflare?
+
+    * A verified cart always wins: a site we could shop on is not blocked.
+    * Hard markers (challenge page / document 403 from Cloudflare) mean blocked.
+    * Cookies alone are only a hint: blocked only if the platform stayed unknown and the agent itself
+      reported a Cloudflare block.
+    """
+    if in_cart:
+        return False
+    if det.get("page") or det.get("header_403"):
+        return True
+    if det.get("cookies") and det.get("platform") in PLATFORM_UNKNOWN:
+        text = (agent_text or "").lower()
+        if re.search(r"blocked.{0,40}cloudflare|cloudflare.{0,40}block", text):
+            return True
+    return False
 
 
 async def capture_checkout_screenshot(
@@ -452,88 +498,73 @@ async def capture_checkout_screenshot(
     screenshot_dir: Path,
     index: int,
 ) -> str | None:
+    """Screenshot the checkout page of the current host. Returns None if no checkout page is open."""
     screenshot_dir.mkdir(parents=True, exist_ok=True)
     host = urlparse(target_url).hostname or f"site_{index}"
     out_path = screenshot_dir / f"{index:02d}_{sanitize_filename_part(host)}.png"
 
-    pw = await async_playwright().start()
     try:
-        browser = await pw.chromium.connect_over_cdp(cdp_url)
-        try:
+        async with cdp_browser(cdp_url) as browser:
             candidates = []
             for ctx in browser.contexts:
                 for page in ctx.pages:
-                    if page.is_closed():
+                    if page.is_closed() or not host_matches(page.url, target_url):
                         continue
                     url_l = (page.url or "").lower()
-                    is_checkout_url = any(k in url_l for k in ("checkout", "onepage", "kasse", "cassa"))
-                    is_same_host = host_matches(page.url, target_url)
-                    if is_checkout_url:
-                        score = (2 if is_same_host else 1)
-                        candidates.append((score, page))
-
-            page_to_shot = None
-            if candidates:
-                candidates.sort(key=lambda item: item[0], reverse=True)
-                page_to_shot = candidates[0][1]
-            else:
-                for ctx in browser.contexts:
-                    for page in reversed(ctx.pages):
-                        if not page.is_closed() and host_matches(page.url, target_url):
-                            page_to_shot = page
-                            break
-                    if page_to_shot:
-                        break
-
-            if page_to_shot is None:
+                    if any(k in url_l for k in CHECKOUT_KEYWORDS):
+                        candidates.append(page)
+            if not candidates:
                 return None
-
-            await asyncio.wait_for(
-                page_to_shot.screenshot(path=str(out_path), full_page=False),
-                timeout=10.0,
-            )
+            await asyncio.wait_for(candidates[-1].screenshot(path=str(out_path), full_page=False), timeout=10.0)
             return str(out_path)
-        except Exception:
-            return None
-        finally:
-            try:
-                await browser.close()
-            except Exception:
-                pass
-    finally:
-        try:
-            await pw.stop()
-        except Exception:
-            pass
+    except Exception:
+        return None
+
+
+async def find_current_url(cdp_url: str, target_url: str) -> str | None:
+    """URL of the open tab of the current site that matters most: a checkout tab if there is one."""
+    try:
+        async with cdp_browser(cdp_url) as browser:
+            urls = [
+                page.url
+                for ctx in browser.contexts
+                for page in ctx.pages
+                if not page.is_closed() and host_matches(page.url, target_url)
+            ]
+    except Exception:
+        return None
+    for url in reversed(urls):
+        if any(k in url.lower() for k in CHECKOUT_KEYWORDS):
+            return url
+    return urls[-1] if urls else None
 
 
 def build_task_prompt(target_url: str) -> str:
-    return f"""Open {target_url} and complete the following steps carefully. Do NOT hardcode assumptions; inspect the live page.
+    return f"""Open {target_url} and complete the following steps carefully. Do NOT assume anything about the site; inspect the live page.
 
 1. Detect & inspect:
-   - First determine whether Cloudflare is blocking or challenging the site (e.g. "Just a moment...", "Attention Required: Cloudflare", CAPTCHA interstitial, _cf_bm/cf_clearance cookie, HTTP 403 challenge). If blocked by Cloudflare, DO NOT retry in loops — immediately report "blocked by Cloudflare" and finish.
-   - Identify the e-commerce platform if possible (Magento vs Shopify / WooCommerce / Shopware / JTL / other).
-   - Determine what page type you landed on (homepage, category/listing grid, product page, search/CMS/cart/error page).
+   - First determine whether Cloudflare is blocking or challenging the site ("Just a moment...", "Attention Required: Cloudflare", a CAPTCHA interstitial, a __cf_bm / cf_clearance cookie, an HTTP 403 challenge). If Cloudflare blocks you, report "blocked by Cloudflare" and finish immediately - do NOT retry in loops.
+   - Determine the e-commerce platform: Magento vs Shopify / WooCommerce / Shopware / JTL / other.
+   - Determine what kind of page you landed on (homepage, category/listing grid, product page, search/CMS/cart/error page).
 
 2. Overlays:
-   - Dismiss cookie banners, consent managers (Usercentrics, CookieFirst, eRecht24, etc.), newsletter popups, region/age gates, or chat widgets so they do not block clicks.
-   - Prefer "Accept all" / "Alle akzeptieren" / "Alles akzeptieren" when available; re-check after navigation.
-   - If you hit a hard CAPTCHA or mandatory login wall that cannot be passed, report it as a blocker and finish.
+   - Dismiss cookie banners, consent managers (Usercentrics, CookieFirst, eRecht24, ...), newsletter popups, age/region gates and chat widgets; any dismissal method is fine.
+   - Prefer "Accept all" / "Alle akzeptieren" / "Alles akzeptieren" when available. Re-check after EVERY navigation, because overlays swallow clicks.
+   - A hard CAPTCHA or a mandatory login wall that cannot be passed is a blocker: report it and finish.
 
 3. Add to cart:
-   - If already on a product page, add the product to the cart.
-   - If on a homepage, category grid, or search page, navigate to a product page first and add it to the cart.
-   - Select any required product options (such as size, color, variant, or required fields) before adding to cart.
+   - On a product page, click "Add to Cart" ("In den Warenkorb").
+   - From a homepage, category grid or search page, open a product first, then add it.
+   - Select any required options (size, color, variant, required fields) before adding.
 
 4. Verify:
-   - Call `verify_magento_cart` as a tool / function call (NOT as Python code inside a script).
-   - Only treat the Magento add-to-cart as confirmed when `verify_magento_cart` returns `in_cart: true`.
-   - If the store is NOT Magento (e.g., Shopify, WooCommerce, Shopware, JTL), `verify_magento_cart` may legitimately return `in_cart: false` because `mage-cache-storage` does not exist there — report the detected platform clearly and finish instead of fabricating a Magento cart.
+   - Call `verify_magento_cart` as a tool / function call, NOT as Python code.
+   - Finish the add-to-cart part only after it returns in_cart: true.
+   - If the shop is NOT Magento (Shopify, WooCommerce, Shopware, JTL, ...), it will legitimately return in_cart: false because there is no mage-cache-storage. Then report the detected platform and finish instead of fabricating a Magento cart.
 
 5. Checkout:
-   - Once the item is in the cart, open the cart and proceed to checkout ("Proceed to Checkout" / "Zur Kasse" / "Checkout" / "Kasse").
-   - Navigate to the step that shows the delivery / shipping address form (email, name, street, ZIP, city, country, phone).
-   - CRITICAL: DO NOT type or fill any data into the shipping/address form fields (leave email, name, street, ZIP, city, phone empty). Scroll the address form into view, leave the browser on that page, and finish with a clear summary.
+   - Open the cart, click "Proceed to Checkout" / "Zur Kasse" / "Checkout" / "Kasse", and reach the step that shows the delivery / shipping address form (email, name, street, ZIP, city, country, phone).
+   - CRITICAL: do NOT type anything into that form. Scroll it into view, leave the browser on that page, then finish with a short summary (platform, page type, whether the cart was verified).
 """
 
 
@@ -561,6 +592,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--headless", action="store_true", default=os.getenv("MAGENTO_HEADLESS", "0") == "1")
     parser.add_argument("--proxy", default=os.getenv("MAGENTO_PROXY", ""))
     parser.add_argument("--user-agent", default=os.getenv("MAGENTO_USER_AGENT", ""))
+    parser.add_argument("--locale", default=os.getenv("MAGENTO_LOCALE", "de-DE"))
     parser.add_argument("--viewport-width", type=int, default=int(os.getenv("MAGENTO_VIEWPORT_WIDTH", "1280")))
     parser.add_argument("--viewport-height", type=int, default=int(os.getenv("MAGENTO_VIEWPORT_HEIGHT", "800")))
     parser.add_argument("--cookies", default=os.getenv("MAGENTO_COOKIES", ""))
@@ -581,6 +613,8 @@ async def run_pipeline(args: argparse.Namespace) -> list[dict[str, Any]]:
     if not urls:
         raise ValueError(f"No valid URLs found in {args.urls}")
 
+    llm = build_llm(args.llm, args.model, args.api_key or None)
+
     temp_dir: str | None = None
     if args.profile_dir:
         user_data_dir = args.profile_dir
@@ -590,13 +624,13 @@ async def run_pipeline(args: argparse.Namespace) -> list[dict[str, Any]]:
         user_data_dir = temp_dir
 
     cdp_url = f"http://127.0.0.1:{args.cdp_port}"
-    llm = build_llm(args.llm, args.model, args.api_key or None)
 
     tools = Tools()
 
     @tools.action(
         "Verify the Magento shopping cart. Reads the 'mage-cache-storage' key from the current site's "
-        "localStorage over CDP and returns JSON with 'in_cart', 'summary_count', 'items_count', 'subtotal_amount'."
+        "localStorage over CDP and returns JSON with 'in_cart', 'summary_count', 'items_count', 'subtotal_amount'. "
+        "Call it after clicking 'Add to Cart' to confirm the item really landed in the cart."
     )
     async def verify_magento_cart() -> str:
         res = await read_magento_cart_over_cdp(cdp_url, CURRENT_TARGET_URL)
@@ -622,6 +656,8 @@ async def run_pipeline(args: argparse.Namespace) -> list[dict[str, Any]]:
         launch_kwargs["proxy"] = {"server": args.proxy}
     if args.user_agent:
         launch_kwargs["user_agent"] = args.user_agent
+    if args.locale:
+        launch_kwargs["locale"] = args.locale
 
     context = await pw.chromium.launch_persistent_context(**launch_kwargs)
     bu_browser: Browser | None = None
@@ -642,16 +678,20 @@ async def run_pipeline(args: argparse.Namespace) -> list[dict[str, Any]]:
 
         if args.cookies:
             cookies_path = Path(args.cookies)
-            if cookies_path.exists():
+            try:
                 loaded_cookies = json.loads(cookies_path.read_text(encoding="utf-8"))
                 if isinstance(loaded_cookies, list) and loaded_cookies:
                     await context.add_cookies(loaded_cookies)
+            except Exception as exc:
+                print(f"[warn] could not load cookies from {cookies_path}: {exc}")
 
         await wait_for_cdp(args.cdp_port)
         bu_browser = Browser(cdp_url=cdp_url, keep_alive=True)
 
         for idx, url in enumerate(urls, start=1):
             CURRENT_TARGET_URL = url
+            CF_403_HEADER_HOSTS.clear()
+            ALIAS_HOSTS.clear()
             entry: dict[str, Any] = {
                 "url": url,
                 "platform": None,
@@ -663,53 +703,101 @@ async def run_pipeline(args: argparse.Namespace) -> list[dict[str, Any]]:
                 "final_result": None,
                 "cart": None,
                 "screenshot": None,
+                "final_url": None,
             }
 
             try:
                 page = context.pages[0] if context.pages else await context.new_page()
                 _attach_response_monitor(page)
-                await page.goto(url, wait_until="domcontentloaded", timeout=30000)
 
-                agent = Agent(
-                    task=build_task_prompt(url),
-                    llm=llm,
-                    browser=bu_browser,
-                    tools=tools,
-                )
-                agent_res = await agent.run(max_steps=args.max_steps, timeout=args.timeout)
-
-                final_text = None
+                # A failed/slow navigation must not skip detection, so it gets its own try.
+                nav_error: str | None = None
                 try:
-                    final_text = agent_res.final_result()
+                    await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                except Exception as exc:
+                    nav_error = str(exc)
+                    entry["error"] = f"navigation: {nav_error}"
+
+                register_alias(page.url)  # the start URL may have redirected to another domain
+                unreachable = bool(nav_error) and any(m in nav_error for m in FATAL_NAV_ERRORS)
+                skip_agent = unreachable
+
+                if not skip_agent:
+                    # Cloudflare JS challenges often clear themselves in a few seconds; if it does not,
+                    # do not burn the agent's step budget on it.
+                    det = await detect_cloudflare_and_platform(cdp_url, url)
+                    for _ in range(3):
+                        if not det["page"]:
+                            break
+                        await asyncio.sleep(3)
+                        det = await detect_cloudflare_and_platform(cdp_url, url)
+                    if det["page"]:
+                        skip_agent = True
+                        entry["final_result"] = "blocked by Cloudflare (challenge page; agent not started)"
+
+                final_text: str | None = entry["final_result"]
+                agent_urls: list[str] = []
+                if not skip_agent:
+                    agent = Agent(
+                        task=build_task_prompt(url),
+                        llm=llm,
+                        browser=bu_browser,
+                        tools=tools,
+                    )
+                    agent_res = await agent.run(max_steps=args.max_steps, timeout=args.timeout)
+                    try:
+                        final_text = agent_res.final_result()
+                    except Exception:
+                        final_text = str(agent_res)
+                    entry["final_result"] = final_text
+                    try:
+                        # URLs the agent visited; it often works in its own tab, not in ours.
+                        agent_urls = [u for u in agent_res.urls() if isinstance(u, str) and u.startswith("http")]
+                    except Exception:
+                        agent_urls = []
+                    entry["agent_success"] = bool(getattr(agent_res, "success", False))
+                    if getattr(agent_res, "error", None):
+                        entry["error"] = str(agent_res.error)
+
+                try:
+                    final_url = (
+                        agent_urls[-1] if agent_urls else await find_current_url(cdp_url, url)
+                    ) or page.url
+                    register_alias(final_url)  # the agent may have moved to another (checkout) domain
+                    entry["final_url"] = final_url
                 except Exception:
-                    final_text = str(agent_res)
+                    pass
 
-                entry["final_result"] = final_text
-                entry["agent_success"] = bool(getattr(agent_res, "success", False))
-                if getattr(agent_res, "error", None):
-                    entry["error"] = str(agent_res.error)
-
-                is_cf, platform, cf_markers = await detect_cloudflare_and_platform(cdp_url, url)
-                entry["cloudflare"] = is_cf
-                entry["cloudflare_markers"] = cf_markers
-                entry["platform"] = platform
-
+                # Ground truth: never trust the agent's own verdict.
                 cart_truth = await read_magento_cart_over_cdp(cdp_url, url)
                 entry["cart"] = cart_truth
+                in_cart = bool(cart_truth.get("in_cart"))
 
-                if is_cf:
+                det = await detect_cloudflare_and_platform(cdp_url, url)
+                is_cf = decide_cloudflare(det, in_cart, final_text)
+                platform = det.get("platform")
+                if in_cart:
+                    platform = "Magento"  # mage-cache-storage with items exists only on Magento
+                elif is_cf and platform in PLATFORM_UNKNOWN:
+                    platform = "Cloudflare-protected"
+                entry["cloudflare"] = is_cf
+                entry["cloudflare_markers"] = cloudflare_marker_string(det)
+                entry["platform"] = platform
+
+                if unreachable:
+                    entry["status"] = "error"
+                elif is_cf:
                     entry["status"] = "blocked_cloudflare"
-                elif platform and platform.lower() not in ("magento", "unknown"):
-                    entry["status"] = "platform_mismatch"
-                elif cart_truth.get("in_cart"):
-                    screenshot_path = await capture_checkout_screenshot(
+                elif in_cart:
+                    entry["screenshot"] = await capture_checkout_screenshot(
                         cdp_url=cdp_url,
                         target_url=url,
                         screenshot_dir=Path(args.screenshot_dir),
                         index=idx,
                     )
-                    entry["screenshot"] = screenshot_path
-                    entry["status"] = "success"
+                    entry["status"] = "success" if entry["screenshot"] else "cart_ok_no_checkout"
+                elif platform not in PLATFORM_UNKNOWN and platform != "Magento":
+                    entry["status"] = "platform_mismatch"
                 else:
                     entry["status"] = "cart_not_verified"
 
@@ -718,11 +806,13 @@ async def run_pipeline(args: argparse.Namespace) -> list[dict[str, Any]]:
                 entry["error"] = str(exc)
 
             results.append(entry)
+            print(f"[{idx}/{len(urls)}] {url} -> {entry['status']} (platform: {entry['platform']})")
 
             if entry["status"] == "success" and args.stop_on_success:
                 break
 
     finally:
+        Path(args.output).write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
         if bu_browser is not None:
             try:
                 await bu_browser.stop()
@@ -739,8 +829,6 @@ async def run_pipeline(args: argparse.Namespace) -> list[dict[str, Any]]:
         if temp_dir and Path(temp_dir).exists():
             shutil.rmtree(temp_dir, ignore_errors=True)
 
-    output_path = Path(args.output)
-    output_path.write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
     return results
 
 

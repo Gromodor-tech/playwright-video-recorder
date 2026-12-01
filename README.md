@@ -1,226 +1,127 @@
-# Video Recorder, Zoom Post-Processing & Company Enrichment Service
+# Magento Cart & Checkout Agent (Browser-Use + Playwright + DeepSeek)
 
-Comprehensive solution for automated browser video recording with Camtasia-style mouse zoom effects, background video processing via FFmpeg, and CSV-based company & Impressum data enrichment backed by PostgreSQL and Docker.
+For every URL in a text file the script launches its own Playwright Chromium, exposes it over the
+Chrome DevTools Protocol (CDP), and connects a Browser-Use AI agent to that same browser. The agent
+works out what kind of page it landed on, adds a product to the cart, confirms it with the custom tool
+`verify_magento_cart`, opens checkout and stops on the delivery-address form. The script then re-reads
+the cart itself (ground truth), takes a screenshot of the checkout form and writes a JSON report.
 
-## Core Components
+## How it works
 
-* **Recorder (`capture_video.py`, `qscript.py`)**: Records browser sessions per CSV row using Python and Playwright, captures zoom events (via `F5` hotkey or programmatic `window.__zoomAt`), and uploads videos alongside `.zoom.json` sidecars.
-* **Web Service (`web_service.py`)**: Flask application served under Apache + `mod_wsgi`. Handles video uploads, URL lookups by company name, media file serving, company records, and zoom job management.
-* **Company & Impressum Enrichment (`enrich_companies.py`, `impressum.py`, `db.py`, `schema.sql`)**: Imports and enriches company records from CSV datasets (`input.csv`, `companies.csv`), parses *Impressum* pages for legal/contact details, and persists structured records in PostgreSQL (with optional LLM extraction via DeepSeek API).
-* **Zoom Post-Processing (`apply_zoom.py`)**: Uses FFmpeg `zoompan` filters with smoothstep easing to render smooth zoom-in, hold, and zoom-out transitions centered on cursor coordinates.
-* **Background Worker (`worker.py`)**: Dedicated container polling PostgreSQL (`FOR UPDATE SKIP LOCKED`) to process pending zoom jobs asynchronously and update database statuses.
+1. **Launcher** - `launch_persistent_context` with `--remote-debugging-port` and `--remote-allow-origins=*`,
+   optional proxy, user agent, stealth init script and cookies.
+2. **CDP bridge** - `Browser(cdp_url=http://127.0.0.1:<port>, keep_alive=True)` hands that exact browser to Browser-Use.
+3. **Custom tool** - `verify_magento_cart` connects over CDP, reads `localStorage['mage-cache-storage']`
+   only from tabs of the current host and returns `in_cart`, `summary_count`, `items_count`, `subtotal_amount`.
+4. **Agent** - one prompt, no URL-type branching in code: detect platform and Cloudflare, dismiss overlays,
+   add to cart, verify with the tool, go to checkout without filling the form.
+5. **Loop + verification** - per URL: Cloudflare/platform detection, independent cart re-read, checkout screenshot.
 
-## Architecture
+## Requirements
 
-```
- recorder (host)  --upload video + <video>.zoom.json-->  host:8000
-                                                            |
-                                 [ web container ]  Apache :80 + mod_wsgi + Flask
-                                     |  Apache serves /media/ directly (Alias), the rest goes to Flask
-                                     |  status 'pending'
-                                     v
- [ db container ]  postgres:16  <---- polls ----  [ worker container ]  python worker.py + ffmpeg
-   volume db_data                                        |
-                                                         v
-            volume "uploads" (/app/uploads, shared by web and worker):
-            ACME.webm, ACME.zoom.json (sidecar), ACME.zoomed.webm (result)
-```
+* Python 3.11+
+* `pip install -r requirements.txt` (`browser-use==1.0.6` is pinned on purpose)
+* A browser: either Playwright's Chromium (`python -m playwright install chromium`) or an installed
+  Chrome/Edge via `--channel chrome|msedge`
+* A DeepSeek API key
 
-`web`, `worker`, and `enrich` share the same Docker image (`Dockerfile` with FFmpeg pre-installed); `worker` and `enrich` override the container entrypoint to run their respective scripts.
+## Setup
 
-## Project Structure
-
-| File / Directory | Purpose |
-| --- | --- |
-| `qscript.py` | Playwright recording scenario & zoom capture (`F5` hotkey, `window.__zoomAt`, visual indicator ring, `<video>.zoom.json` generator) |
-| `apply_zoom.py` | Zoom math & FFmpeg post-processing CLI (`--video`, `--dry-run`, `--ffmpeg`, `--supersample`, `--crf`) |
-| `check_f5.py` | Standalone manual check for the `F5` zoom toggle in a visible Chromium window (25s session) |
-| `enrich_companies.py` | CSV company data import and enrichment pipeline |
-| `impressum.py` | Impressum page discovery and legal/contact data extraction |
-| `db.py`, `schema.sql` | PostgreSQL connection utilities and database schema initialization |
-| `input.csv`, `companies.csv` | Input and enriched CSV company datasets |
-| `worker.py` | Background job queue consumer (`FOR UPDATE SKIP LOCKED`) running FFmpeg zoom rendering |
-| `web_service.py` | Flask REST API, PostgreSQL persistence layer, and zoom job endpoints |
-| `video_client.py` | Python HTTP client (`UploadVideo`, `GetVideoURL`, `GetJob`, `ProcessVideo`, `WaitForProcessed`) |
-| `capture_video.py` | Batch CSV loop for recording, uploading, and previewing processed videos |
-| `Dockerfile`, `docker-compose.yml` | Multi-container stack (`web`, `worker`, `db`, and `enrich` under `tools` profile) with `uploads` and `db_data` volumes |
-| `app.wsgi`, `apache-video.conf`, `docker-entrypoint.sh` | Apache + `mod_wsgi` configuration and container startup script |
-| `.env.example`, `.gitignore`, `.dockerignore` | Environment configuration template and ignore rules (`.env` is excluded from Git) |
-| `tests/`, `pytest.ini`, `requirements-dev.txt` | Unit and integration test suite |
-| `.github/workflows/tests.yml` | GitHub Actions CI pipeline running `pytest` on Python `3.12` |
-
-## Setup & Running the Stack
-
-### Prerequisites
-
-* Docker and Docker Compose (Docker Desktop on Windows/macOS)
-* Python 3.12+ (if running the host recorder or enrichment scripts locally outside Docker)
-
-### 1. Start Docker Containers (Works Out of the Box)
-
-The stack runs immediately **without creating a `.env` file**—`docker-compose.yml` provides built-in defaults (`DB_NAME=videos`, `DB_USER=video_user`, `DB_PASSWORD=video_pass`) across `db`, `web`, `worker`, and `enrich`.
-
-```powershell
-docker compose up -d --build
+```bash
+pip install -r requirements.txt
+python -m playwright install chromium     # skip if you use --channel chrome / msedge
+cp .env.example .env                      # then put your DEEPSEEK_API_KEY into .env
 ```
 
-* **Web Service URL:** `http://127.0.0.1:8000`
-* **Health Check:** `GET http://127.0.0.1:8000/health` -> `{"status": "ok"}`
-* **Check Container Status:** `docker compose ps` (`web`, `worker`, and `db` running)
-* **Follow Worker Logs:** `docker compose logs -f worker`
+Never commit `.env` (it is in `.gitignore`).
 
-### 2. Optional Environment Overrides (`.env`)
+## Usage
 
-Create a `.env` file only if you need to provide `DEEPSEEK_API_KEY` for LLM-assisted enrichment or override default database credentials:
-
-```powershell
-cp .env.example .env
+```bash
+python magento_cart_agent.py --urls urls.txt
+python magento_cart_agent.py --urls urls.txt --channel chrome
+python magento_cart_agent.py --urls urls.txt --stop-on-success --max-steps 40 --timeout 300
+python magento_cart_agent.py --urls urls.txt --proxy http://user:pass@host:8080 --cookies cookies.json
 ```
 
-Supported variables in `docker-compose.yml`:
+### Input file
 
-* `DB_NAME` (default: `videos`)
-* `DB_USER` (default: `video_user`)
-* `DB_PASSWORD` (default: `video_pass`)
-* `DEEPSEEK_API_KEY` (optional; empty by default)
-* `DEEPSEEK_MODEL` (default: `deepseek-chat`)
+One URL per line. Blank lines and lines starting with `#` are ignored. Bare domains such as
+`raumluftshop.de` are normalized to `https://raumluftshop.de`.
 
-> **Important Notes on `.env` & Database Volumes:**
-> 1. Never commit `.env` to Git (it is already ignored in `.gitignore`).
-> 2. PostgreSQL initializes `POSTGRES_USER` and `POSTGRES_PASSWORD` only when the `db_data` volume is first created. If you add or change `DB_USER` / `DB_PASSWORD` in `.env` **after** already starting the stack once, reset the volume first to avoid authentication mismatches:
->    ```powershell
->    docker compose down -v
->    docker compose up -d --build
->    ```
-> 3. Existing database schemas are migrated automatically on startup (`ADD COLUMN IF NOT EXISTS`).
+### Options
 
-To stop the stack while keeping volumes intact:
+| Option | Env variable | Default | Meaning |
+| --- | --- | --- | --- |
+| `--urls` | `MAGENTO_URLS` | `urls.txt` | Input file |
+| `--llm` | `MAGENTO_LLM` | `auto` | `auto`, `deepseek`, `openai`, `anthropic`, `google` |
+| `--model` | `MAGENTO_MODEL` / `DEEPSEEK_MODEL` | `deepseek-flash` for DeepSeek | Model name (`deepseek:<model>` string) |
+| `--api-key` | `DEEPSEEK_API_KEY` | - | API key (env or `.env` preferred) |
+| `--cdp-port` | `MAGENTO_CDP_PORT` | `9222` | Remote-debugging port |
+| `--profile-dir` | `MAGENTO_PROFILE_DIR` | temp dir | Persistent profile (a temp dir is removed afterwards) |
+| `--channel` | `MAGENTO_CHANNEL` | - | `chrome` or `msedge` |
+| `--executable-path` | `MAGENTO_EXECUTABLE_PATH` | - | Custom browser binary |
+| `--headless` | `MAGENTO_HEADLESS=1` | off | Headless mode |
+| `--proxy` | `MAGENTO_PROXY` | - | `scheme://[user:pass@]host[:port]` |
+| `--user-agent` | `MAGENTO_USER_AGENT` | - | Custom user agent |
+| `--locale` | `MAGENTO_LOCALE` | `de-DE` | Browser language (pages and Cloudflare challenge come in this language) |
+| `--viewport-width/-height` | `MAGENTO_VIEWPORT_WIDTH/HEIGHT` | `1280` / `800` | Viewport |
+| `--cookies` | `MAGENTO_COOKIES` | - | JSON file for `context.add_cookies` |
+| `--stealth-js` / `--no-stealth-js` | `MAGENTO_STEALTH_JS` | on | Hide `navigator.webdriver`, spoof languages/plugins |
+| `--max-steps` | `MAGENTO_MAX_STEPS` | `35` | Agent step budget per URL |
+| `--timeout` | `MAGENTO_TIMEOUT` | `240` | Agent timeout per URL (seconds) |
+| `--stop-on-success` | - | off | Stop after the first verified cart |
+| `--screenshot-dir` | `MAGENTO_SCREENSHOT_DIR` | `checkout_screenshots` | Screenshot folder |
+| `--output` | `MAGENTO_OUTPUT` | `results.json` | JSON report |
+| `--env-file` | - | `.env` | Env file loaded before argument parsing |
 
-```powershell
-docker compose down
-```
+## Output
 
-## Company & Impressum Enrichment
-
-The `enrich` service is configured under the `tools` Docker Compose profile so it runs on demand without blocking the main `web` / `worker` services:
-
-* **`schema.sql` & `db.py`**: Define and manage PostgreSQL tables and connection lifecycle.
-* **`impressum.py`**: Discovers and extracts legal/contact information from company *Impressum* pages.
-* **`enrich_companies.py`**: Reads CSV records (`input.csv` / `companies.csv`), runs enrichment, and stores results in PostgreSQL.
-
-Run enrichment inside Docker (passes all environment variables, including `DEEPSEEK_API_KEY` if set):
-
-```powershell
-docker compose --profile tools run --rm enrich
-```
-
-## Zoom Recording & Post-Processing
-
-### 1. Event Capture (`qscript.py`)
-
-Zoom is applied as a **post-processing effect**—only timestamped toggle events are saved during recording:
-
-* **`F5` Hotkey**: Toggles zoom at the current cursor position (`in` on first press, `out` on second press) without reloading the page. Requires a visible browser window (`HEADLESS=0`).
-* **`window.__zoomAt(x, y)`**: Programmatic trigger used inside Playwright scenarios (`zoom_toggle()` / `zoom_pulse()`). Set `ZOOM_DEMO=0` to disable demo zooms.
-* **Visual Feedback**: Displays a brief colored ring at the target coordinates (**green** = zoom in, **red** = zoom out).
-* **1:1 Coordinate Mapping**: `record_video_size` matches `viewport` (`1280x720`), ensuring cursor coordinates map directly to video pixels.
-* **Sidecar Output**: `<video>.zoom.json` is generated next to the video **only if at least one zoom event occurred**:
+`results.json` contains one entry per URL:
 
 ```json
 {
-  "viewport": {"width": 1280, "height": 720},
-  "fps": 25,
-  "zoom_factor": 2.0,
-  "ramp_sec": 0.5,
-  "events": [
-    {"t": 3.0, "x": 640, "y": 360, "type": "in"},
-    {"t": 8.0, "x": 640, "y": 360, "type": "out"}
-  ]
+  "url": "https://example-shop.de",
+  "platform": "Magento",
+  "cloudflare": false,
+  "cloudflare_markers": "",
+  "status": "success",
+  "agent_success": true,
+  "error": null,
+  "final_result": "...",
+  "cart": {"found": true, "in_cart": true, "summary_count": 1, "items_count": 1, "subtotal_amount": 29.9},
+  "screenshot": "checkout_screenshots/01_example-shop.de.png"
 }
 ```
 
-Use `ZOOM_TIME_OFFSET_SEC` in `qscript.py` if minor start-time calibration is needed.
+| `status` | Meaning |
+| --- | --- |
+| `success` | Cart verified by the script itself and a checkout-form screenshot was saved |
+| `cart_ok_no_checkout` | Cart verified, but no checkout page of the current site was open, so no screenshot |
+| `blocked_cloudflare` | Cloudflare protection detected (see `cloudflare_markers`); not bypassed |
+| `platform_mismatch` | Not a Magento shop (Shopify, WooCommerce, Shopware, JTL, ...); a missing `mage-cache-storage` is expected, not a failed add |
+| `cart_not_verified` | Magento (or unknown) shop, but the independent cart read did not find an item |
+| `error` | Site unreachable or an exception during the run (see `error`) |
 
-### 2. FFmpeg Post-Processing (`apply_zoom.py`)
+### Cloudflare detection
 
-```powershell
-python apply_zoom.py --video video/ACME_GmbH.webm              # -> video/ACME_GmbH.zoomed.webm
-python apply_zoom.py --video video/ACME_GmbH.webm --dry-run    # Print FFmpeg command without encoding
-python apply_zoom.py --video video/ACME_GmbH.webm --ffmpeg "C:\tools\ffmpeg\bin\ffmpeg.exe"
-```
-
-Or run inside the Docker worker container:
-
-```powershell
-docker compose run --rm --entrypoint python worker apply_zoom.py --video /app/uploads/ACME_GmbH.webm
-```
-
-**Processing Rules:**
-
-* Pairs every `in` event with the following `out` event (holding zoom between timestamps); an unpaired trailing `in` holds until the end of the video.
-* Uses smoothstep easing (`ease-in` / `ease-out`) calculated per frame.
-* Clamps the `iw/zoom x ih/zoom` crop window within frame boundaries.
-* Upscales input 2x (`--supersample`) prior to cropping to prevent integer-pixel jitter during slow zooms, outputting a VP9 `.webm` at the original resolution.
-* Copies the input file unchanged if no sidecar or events exist.
-
-## API Endpoints & Worker Workflow
-
-1. Recorder uploads the video and optional `<video>.zoom.json` sidecar via `POST /upload`.
-2. Web service saves both files to `/app/uploads` and sets `process_status = 'pending'`.
-3. `worker` locks the pending row (`FOR UPDATE SKIP LOCKED`), renders `<name>.zoomed.webm`, and updates PostgreSQL (`process_status = 'done'`, `processed_video_url`, `processed_file_path`, `processed_at`, or `failed` with `process_error`). Interrupted jobs are re-queued on worker startup.
-
-**Job Status Lifecycle:** `none` (no sidecar) -> `pending` -> `processing` -> `done` | `failed`
-
-| Method | Endpoint | Description |
-| --- | --- | --- |
-| `POST` | `/upload` | Multipart upload (`file`, `company_name`, optional `zoom` sidecar); returns `{"company_name", "video_url"}` |
-| `GET` | `/get_video_url?company_name=X` | Returns original video URL (`404` if not found) |
-| `GET` | `/get_processed_video_url?company_name=X` | Returns zoomed video URL (`404` until processing completes) |
-| `GET` | `/jobs` / `/jobs/<id>` | Lists zoom jobs (supports `?company_name=X`) or fetches a single job |
-| `POST` | `/jobs/<id>/process` | Queues or re-queues video processing (`202` accepted, `409` if already active) |
-| `GET` | `/media/<file>`, `/videos`, `/health` | Direct media delivery via Apache, video listing, and healthcheck |
-
-## Recording & Uploading Videos
-
-Install host dependencies and Playwright Chromium:
-
-```powershell
-pip install -r requirements.txt
-python -m playwright install chromium
-python capture_video.py --server http://127.0.0.1:8000 --wait-processed 300
-```
-
-* `--wait-processed SECONDS`: Waits for the worker to finish zoom rendering before opening the zoomed video preview.
-* `--view-seconds N`: Duration to keep the preview window open (default: `5`; `0` waits for `Enter`).
-* `HEADLESS=0`: Runs Chromium visibly (recommended to avoid DuckDuckGo bot checks and to use `F5` manual zoom).
-
-**Manual cURL Test:**
-
-```bash
-curl -F "file=@video/Test Company Minsk.webm" \
-     -F "zoom=@video/Test Company Minsk.zoom.json" \
-     -F "company_name=Test Company Minsk" \
-     http://127.0.0.1:8000/upload
-
-curl "http://127.0.0.1:8000/jobs?company_name=Test%20Company%20Minsk"
-curl "http://127.0.0.1:8000/get_processed_video_url?company_name=Test%20Company%20Minsk"
-```
-
-## Testing & CI
-
-Run the test suite locally:
-
-```powershell
-pip install -r requirements-dev.txt
-python -m pytest -v
-```
-
-* **`tests/test_apply_zoom.py`**: Tests zoom math, smoothstep ramps, boundary clamping, sidecar parsing, dry-run output, and FFmpeg rendering verification.
-* **`tests/test_zoom_capture.py`**: Tests `ZoomRecorder`, conditional sidecar writing, and `__zoomAt`/`F5` event handling.
-* **`tests/test_docker_stack.py`**: End-to-end Docker integration test (enabled via `RUN_DOCKER_TESTS=1 python -m pytest tests/test_docker_stack.py -v`).
-
-**Continuous Integration:** `.github/workflows/tests.yml` automatically runs `pytest` on `ubuntu-latest` using **Python 3.12** on every `push` and `pull_request`.
+* **Hard markers** (page is a challenge): challenge title or short page text (English, German, French, Spanish,
+  Russian), Cloudflare challenge scripts/elements (`challenges.cloudflare.com`, `_cf_chl_opt`, `#challenge-form`,
+  `.cf-turnstile`) on a short page, or an HTTP 403 *document* response with `Server: cloudflare`. The checks do
+  not depend on the browser language. If the challenge page is still there a few seconds after loading, the agent is not
+  started at all, so no step budget is wasted.
+* **Soft marker**: the `__cf_bm` / `cf_clearance` cookie. Any site behind Cloudflare sets it, so it is only
+  recorded in `cloudflare_markers`; it counts as a block only if the platform stayed unknown and the agent
+  itself reported a Cloudflare block.
+* A verified cart always wins: a shop we could shop on is not recorded as blocked.
 
 ## Notes
 
-* `mod_wsgi` in `requirements.txt` compiles against Apache development headers inside the Docker image and is skipped on Windows. On Linux/macOS hosts without Apache headers, remove `mod_wsgi` if installing locally only for the recorder.
+* The agent's own verdict is never trusted: the cart is re-read by the script over CDP and scoped to the
+  current host (www./subdomains allowed), so carts of earlier sites do not leak into the current result.
+* `connect_over_cdp(...).close()` only disconnects; the shared browser is closed at the very end.
+* The screenshot is taken from a tab of the current site whose URL contains `checkout`, `onepage`, `kasse` or `cassa`.
+* The agent is told not to fill the address form, only to scroll it into view.
+* Redirects to another domain are followed: the host the page really ended up on is treated as the current site for the cart read, detection and screenshot, and the last URL the agent visited is saved as `final_url`.
+* Unreachable sites (DNS/connection/TLS errors) are recorded as `error` without starting the agent.
+* The report is written even if the run is interrupted.
