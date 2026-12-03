@@ -1,0 +1,50 @@
+[
+  {
+    "company_name": "Rupp Onlineshop",
+    "url": "https://rupp-onlineshop.de",
+    "status": 0,
+    "address_source": "db",
+    "country": "Deutschland",
+    "video_path": "address_videos\\Rupp_Onlineshop.webm",
+    "video_url": "http://127.0.0.1:8000/media/Rupp_Onlineshop.webm",
+    "city_autofilled": null,
+    "street_suggested": null,
+    "error": null
+  },
+  {
+    "company_name": "Samenfest",
+    "url": "https://samenfest.de",
+    "status": 0,
+    "address_source": "db",
+    "country": "Deutschland",
+    "video_path": "address_videos\\Samenfest.webm",
+    "video_url": "http://127.0.0.1:8000/media/Samenfest.webm",
+    "city_autofilled": null,
+    "street_suggested": null,
+    "error": null
+  },
+  {
+    "company_name": "Schmuckshopping",
+    "url": "https://schmuckshopping.de",
+    "status": 0,
+    "address_source": "db",
+    "country": "Deutschland",
+    "video_path": "address_videos\\Schmuckshopping.webm",
+    "video_url": "http://127.0.0.1:8000/media/Schmuckshopping.webm",
+    "city_autofilled": true,
+    "street_suggested": false,
+    "error": null
+  },
+  {
+    "company_name": "Senso-Care",
+    "url": "https://senso-care.de",
+    "status": 3,
+    "address_source": "none",
+    "country": null,
+    "video_path": null,
+    "video_url": null,
+    "city_autofilled": null,
+    "street_suggested": null,
+    "error": null
+  }
+]
