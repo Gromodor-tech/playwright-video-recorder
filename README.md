@@ -1,127 +1,106 @@
-# Magento Cart & Checkout Agent (Browser-Use + Playwright + DeepSeek)
+# Task 5: record the address entry on the Magento checkout (QWFV extension)
 
-For every URL in a text file the script launches its own Playwright Chromium, exposes it over the
-Chrome DevTools Protocol (CDP), and connects a Browser-Use AI agent to that same browser. The agent
-works out what kind of page it landed on, adds a product to the cart, confirms it with the custom tool
-`verify_magento_cart`, opens checkout and stops on the delivery-address form. The script then re-reads
-the cart itself (ground truth), takes a screenshot of the checkout form and writes a JSON report.
+`capture_address_video.py` walks the `companies` table, and for every company **without a video** it records
+the postal-address entry on that shop's checkout form while the QWFV Chrome extension autocompletes /
+autofills. The mouse cursor and clicks are highlighted.
 
-## How it works
+## Files
 
-1. **Launcher** - `launch_persistent_context` with `--remote-debugging-port` and `--remote-allow-origins=*`,
-   optional proxy, user agent, stealth init script and cookies.
-2. **CDP bridge** - `Browser(cdp_url=http://127.0.0.1:<port>, keep_alive=True)` hands that exact browser to Browser-Use.
-3. **Custom tool** - `verify_magento_cart` connects over CDP, reads `localStorage['mage-cache-storage']`
-   only from tabs of the current host and returns `in_cart`, `summary_count`, `items_count`, `subtotal_amount`.
-4. **Agent** - one prompt, no URL-type branching in code: detect platform and Cloudflare, dismiss overlays,
-   add to cart, verify with the tool, go to checkout without filling the form.
-5. **Loop + verification** - per URL: Cloudflare/platform detection, independent cart re-read, checkout screenshot.
-
-## Requirements
-
-* Python 3.11+
-* `pip install -r requirements.txt` (`browser-use==1.0.6` is pinned on purpose)
-* A browser: either Playwright's Chromium (`python -m playwright install chromium`) or an installed
-  Chrome/Edge via `--channel chrome|msedge`
-* A DeepSeek API key
+| File | Purpose |
+| --- | --- |
+| `capture_address_video.py` | main tool: companies loop, Impressum fallback, cart -> checkout, recording, upload, DB update, results JSON |
+| `address_entry.py` | the address-entry scenario + suggestion-list detector (pure parts are unit-tested) |
+| `tests/test_address_entry.py` | pytest tests (no browser, no DB) |
+| `magento_cart_agent.py` | Task 4 agent, reused for cart -> checkout |
+| `enrich_companies.py` / `impressum.py` | Task 3 Impressum extraction, called as the address fallback (`enrich_companies.main`) |
+| `db.py` | Task 1/3 connection settings (`DB_*` variables), `wait_for_db`, `init_schema` |
+| `video_client.py` | Task 1 `UploadVideo` (POST /upload) |
 
 ## Setup
 
-```bash
-pip install -r requirements.txt
-python -m playwright install chromium     # skip if you use --channel chrome / msedge
-cp .env.example .env                      # then put your DEEPSEEK_API_KEY into .env
+1. Install and get the browser:
+   ```powershell
+   pip install -r requirements.txt
+   python -m playwright install chromium
+   ```
+   Playwright must be **>= 1.59** (`page.screencast`). Use the bundled Chromium: Chrome and Edge
+   no longer side-load unpacked extensions, so `--channel chrome/msedge` does not work for this task.
+2. Download and unzip the extension so that `manifest.json` lies in the folder:
+   `https://download.qaddress.com/test/qwfv-integration-chromeextension-1.0.0.zip` ->
+   `extensions/qwfv-integration-chrome-extension-1.0.0/` (a single nested folder is found automatically).
+3. Copy `.env.example` to `.env` (`Copy-Item .env.example .env` in PowerShell) and fill in `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`, and `DEEPSEEK_API_KEY`.
+4. The Task 1 stack must be running (`docker compose up -d`). The tool talks to PostgreSQL from the host, so
+   the `db` service must publish its port (`ports: ["5432:5432"]`) and `DB_HOST=127.0.0.1`.
+
+## Run
+
+```powershell
+python capture_address_video.py --dry-run                 # who would be processed, which address fields are missing
+python capture_address_video.py --company "ACME GmbH"     # one company
+python capture_address_video.py --limit 3 --stop-on-first
+python capture_address_video.py --fresh-profile           # delete the Chrome profile first (clean state)
+python capture_address_video.py --skip-upload             # record only
 ```
 
-Never commit `.env` (it is in `.gitignore`).
+## How the extension is loaded (Chrome profile)
 
-## Usage
+`launch_persistent_context(user_data_dir=<.chrome-profile>, headless=False, args=[--disable-extensions-except=..,
+--load-extension=..])` — a persistent profile is the only way Chromium loads an extension. The whole session
+(cart, checkout, recording) runs inside this context. After the launch the tool checks that a
+`chrome-extension://<id>/` service worker exists and logs the id; if there is none it stops with a clear error.
+The same browser is exposed over CDP so the Task 4 Browser-Use agent drives it. If the extension is not detected
+with a reused profile, run once with `--fresh-profile`.
 
-```bash
-python magento_cart_agent.py --urls urls.txt
-python magento_cart_agent.py --urls urls.txt --channel chrome
-python magento_cart_agent.py --urls urls.txt --stop-on-success --max-steps 40 --timeout 300
-python magento_cart_agent.py --urls urls.txt --proxy http://user:pass@host:8080 --cookies cookies.json
+## What happens per company
+
+1. **Select**: companies with no `videos` row (or an empty `video_url`); the rest are skipped.
+2. **Address**: if postcode / city / street / house_no is empty, the address is taken from the stored Task 3
+   `raw_json`, else the Task 3 program runs for this one company (`enrich_companies.main(["--company", name])`). Only **empty** columns are filled, non-empty ones
+   are never overwritten. If the address stays incomplete: `status = 3` and the company is skipped.
+3. **Cart -> checkout**: the Task 4 agent adds a product and opens the address form; the cart is re-read
+   independently (`mage-cache-storage`). Cloudflare / non-Magento / cart failures are recorded and skipped.
+4. **Recording** starts when the postcode field is visible: `page.screencast.show_actions(cursor="pointer")`
+   + `screencast.start(...)`.
+5. **Scenario**: country = Deutschland (confirmed) -> click + type the postcode -> check the city autofill (poll
+   about 3 s) -> if not autofilled, type the city letter by letter (500-700 ms after every letter, the suggestion
+   list is checked each time, the match is clicked with the mouse) -> the same for the street -> house number
+   appended after the street (`Main Street 12`) or typed into a separate house-number field. The order is never
+   placed and unrelated fields stay empty.
+6. **Stop, upload, DB**: `video_client.UploadVideo` (POST /upload, Task 1) upserts the `videos` row; `companies.updated_at` is set and
+   `status` 3 -> 0 when the address is now complete.
+
+A video is uploaded only when the scenario really showed the extension working (city autofilled or selected,
+street suggested). Otherwise the run status is `scenario_incomplete`, the file stays in `address_videos/` and
+the company is retried next time (use `--upload-incomplete` to upload anyway).
+
+## Suggestion list selectors
+
+The suggestion DOM belongs to the extension. Inspect it once in DevTools and, if needed, set
+`QWFV_SUGGESTION_SELECTOR` (several selectors separated by `||`), e.g.
+`QWFV_SUGGESTION_SELECTOR=.qwfv-item||ul.qwfv-list li`. Without it the tool tries `[role="option"]`, `listbox`
+items, jQuery UI / autocomplete / dropdown lists, and then any visible text near the input that equals the target
+exactly. Form fields are found by Magento's standard names (`postcode`, `city`, `street[0]`, `country_id`) and,
+as a fallback, by placeholder / label (Postleitzahl, Stadt, Straße, Hausnummer).
+
+## Tuning the suggestion detector (`--debug-dir`)
+
+If the extension works but no suggestion is recognised (`scenario_incomplete`), run with
+`--debug-dir debug`: after the postcode and after several letters of the city / street the tool saves a
+screenshot and a JSON with the candidate DOM near the input (class names, text, frames, shadow roots).
+Use that to set `QWFV_SUGGESTION_SELECTOR`.
+
+## Results JSON (`address_results.json`)
+
+One entry per company: `company_name`, `url`, `status` (DB code), `run_status`, `address_source`
+(`db` / `impressum` / `db+impressum`), `country`, `video_path`, `video_url`, `city_autofilled`,
+`street_suggested`, `scenario` (all details), `error`.
+
+`run_status`: `ok`, `scenario_incomplete`, `address_incomplete`, `no_website`, `blocked_cloudflare`,
+`platform_mismatch`, `cart_not_verified`, `checkout_not_reached`, `address_form_not_visible`, `unreachable`,
+`video_missing`, `error`.
+
+## Tests
+
+```powershell
+python -m pytest tests/test_address_entry.py -v
 ```
-
-### Input file
-
-One URL per line. Blank lines and lines starting with `#` are ignored. Bare domains such as
-`raumluftshop.de` are normalized to `https://raumluftshop.de`.
-
-### Options
-
-| Option | Env variable | Default | Meaning |
-| --- | --- | --- | --- |
-| `--urls` | `MAGENTO_URLS` | `urls.txt` | Input file |
-| `--llm` | `MAGENTO_LLM` | `auto` | `auto`, `deepseek`, `openai`, `anthropic`, `google` |
-| `--model` | `MAGENTO_MODEL` / `DEEPSEEK_MODEL` | `deepseek-flash` for DeepSeek | Model name (`deepseek:<model>` string) |
-| `--api-key` | `DEEPSEEK_API_KEY` | - | API key (env or `.env` preferred) |
-| `--cdp-port` | `MAGENTO_CDP_PORT` | `9222` | Remote-debugging port |
-| `--profile-dir` | `MAGENTO_PROFILE_DIR` | temp dir | Persistent profile (a temp dir is removed afterwards) |
-| `--channel` | `MAGENTO_CHANNEL` | - | `chrome` or `msedge` |
-| `--executable-path` | `MAGENTO_EXECUTABLE_PATH` | - | Custom browser binary |
-| `--headless` | `MAGENTO_HEADLESS=1` | off | Headless mode |
-| `--proxy` | `MAGENTO_PROXY` | - | `scheme://[user:pass@]host[:port]` |
-| `--user-agent` | `MAGENTO_USER_AGENT` | - | Custom user agent |
-| `--locale` | `MAGENTO_LOCALE` | `de-DE` | Browser language (pages and Cloudflare challenge come in this language) |
-| `--viewport-width/-height` | `MAGENTO_VIEWPORT_WIDTH/HEIGHT` | `1280` / `800` | Viewport |
-| `--cookies` | `MAGENTO_COOKIES` | - | JSON file for `context.add_cookies` |
-| `--stealth-js` / `--no-stealth-js` | `MAGENTO_STEALTH_JS` | on | Hide `navigator.webdriver`, spoof languages/plugins |
-| `--max-steps` | `MAGENTO_MAX_STEPS` | `35` | Agent step budget per URL |
-| `--timeout` | `MAGENTO_TIMEOUT` | `240` | Agent timeout per URL (seconds) |
-| `--stop-on-success` | - | off | Stop after the first verified cart |
-| `--screenshot-dir` | `MAGENTO_SCREENSHOT_DIR` | `checkout_screenshots` | Screenshot folder |
-| `--output` | `MAGENTO_OUTPUT` | `results.json` | JSON report |
-| `--env-file` | - | `.env` | Env file loaded before argument parsing |
-
-## Output
-
-`results.json` contains one entry per URL:
-
-```json
-{
-  "url": "https://example-shop.de",
-  "platform": "Magento",
-  "cloudflare": false,
-  "cloudflare_markers": "",
-  "status": "success",
-  "agent_success": true,
-  "error": null,
-  "final_result": "...",
-  "cart": {"found": true, "in_cart": true, "summary_count": 1, "items_count": 1, "subtotal_amount": 29.9},
-  "screenshot": "checkout_screenshots/01_example-shop.de.png"
-}
-```
-
-| `status` | Meaning |
-| --- | --- |
-| `success` | Cart verified by the script itself and a checkout-form screenshot was saved |
-| `cart_ok_no_checkout` | Cart verified, but no checkout page of the current site was open, so no screenshot |
-| `blocked_cloudflare` | Cloudflare protection detected (see `cloudflare_markers`); not bypassed |
-| `platform_mismatch` | Not a Magento shop (Shopify, WooCommerce, Shopware, JTL, ...); a missing `mage-cache-storage` is expected, not a failed add |
-| `cart_not_verified` | Magento (or unknown) shop, but the independent cart read did not find an item |
-| `error` | Site unreachable or an exception during the run (see `error`) |
-
-### Cloudflare detection
-
-* **Hard markers** (page is a challenge): challenge title or short page text (English, German, French, Spanish,
-  Russian), Cloudflare challenge scripts/elements (`challenges.cloudflare.com`, `_cf_chl_opt`, `#challenge-form`,
-  `.cf-turnstile`) on a short page, or an HTTP 403 *document* response with `Server: cloudflare`. The checks do
-  not depend on the browser language. If the challenge page is still there a few seconds after loading, the agent is not
-  started at all, so no step budget is wasted.
-* **Soft marker**: the `__cf_bm` / `cf_clearance` cookie. Any site behind Cloudflare sets it, so it is only
-  recorded in `cloudflare_markers`; it counts as a block only if the platform stayed unknown and the agent
-  itself reported a Cloudflare block.
-* A verified cart always wins: a shop we could shop on is not recorded as blocked.
-
-## Notes
-
-* The agent's own verdict is never trusted: the cart is re-read by the script over CDP and scoped to the
-  current host (www./subdomains allowed), so carts of earlier sites do not leak into the current result.
-* `connect_over_cdp(...).close()` only disconnects; the shared browser is closed at the very end.
-* The screenshot is taken from a tab of the current site whose URL contains `checkout`, `onepage`, `kasse` or `cassa`.
-* The agent is told not to fill the address form, only to scroll it into view.
-* Redirects to another domain are followed: the host the page really ended up on is treated as the current site for the cart read, detection and screenshot, and the last URL the agent visited is saved as `final_url`.
-* Unreachable sites (DNS/connection/TLS errors) are recorded as `error` without starting the agent.
-* The report is written even if the run is interrupted.
