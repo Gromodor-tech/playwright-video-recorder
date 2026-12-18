@@ -558,7 +558,176 @@ def health():
         return jsonify({"status": "database unavailable"}), 503
     return jsonify({"status": "ok"}), 200
 
+# ---------------------------------------------------------------------------
+# Shareable HTML5 Video Player & Progress Tracking (Task 6)
+# ---------------------------------------------------------------------------
+WATCH_PLAYER_HTML = """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>{{ company_name }} video</title>
+</head>
+<body>
+  <p>{{ company_name }}</p>
+  <video id="player" width="640" height="360" controls>
+    <source src="{{ video_url }}" type="{{ mime_type }}">
+    Your browser does not support HTML5 video.
+  </video>
+  <div id="endscreen" hidden>
+    <a href="https://demo.magento.qaddress.com" target="_blank" rel="noopener">
+      Try our Demo Shop
+    </a>
+  </div>
+  <script>
+    (function () {
+      const TOKEN = {{ token | tojson }};
+      const video = document.getElementById('player');
+      let watched = 0;
+      let lastTs = null;
+      let sent = false;
 
+      function startTimer() {
+        if (lastTs === null) {
+          lastTs = Date.now();
+        }
+      }
+
+      function stopTimer() {
+        if (lastTs !== null) {
+          watched += (Date.now() - lastTs) / 1000;
+          lastTs = null;
+        }
+      }
+
+      video.addEventListener('play', startTimer);
+      video.addEventListener('playing', startTimer);
+      video.addEventListener('pause', stopTimer);
+      video.addEventListener('seeking', stopTimer);
+      video.addEventListener('waiting', stopTimer);
+      video.addEventListener('ended', function () {
+        stopTimer();
+        report(true);
+        document.getElementById('endscreen').hidden = false;
+      });
+
+      function report(force) {
+        if (sent && !force) return;
+        if (watched <= 5) return;
+        const payload = JSON.stringify({
+          token: TOKEN,
+          seconds: Math.round(watched * 10) / 10
+        });
+        if (navigator.sendBeacon) {
+          const blob = new Blob([payload], { type: 'application/json' });
+          navigator.sendBeacon('/watch_progress', blob);
+        } else {
+          fetch('/watch_progress', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: payload,
+            keepalive: true
+          }).catch(function () {});
+        }
+        sent = true;
+      }
+
+      window.addEventListener('pagehide', function () {
+        stopTimer();
+        report(false);
+      });
+    })();
+  </script>
+</body>
+</html>
+"""
+
+
+def _guess_video_mime(video_url: str) -> str:
+    clean_url = (video_url or "").split("?", 1)[0].lower()
+    if clean_url.endswith(".mp4"):
+        return "video/mp4"
+    if clean_url.endswith(".ogv") or clean_url.endswith(".ogg"):
+        return "video/ogg"
+    if clean_url.endswith(".mov"):
+        return "video/quicktime"
+    return "video/webm"
+
+
+@app.route("/watch", methods=["GET"])
+def watch_video():
+    token = (request.args.get("id") or "").strip()
+    if not token:
+        return "Missing id parameter", 400
+
+    row = query_one(
+        get_db(),
+        """
+        SELECT c.id, c.company_name, v.video_url
+        FROM companies c
+        JOIN videos v ON v.company_name = c.company_name
+        WHERE c.link_token = %s
+        """,
+        (token,),
+    )
+    if row is None:
+        return "link invalid or unknown", 404
+
+    return render_template_string(
+        WATCH_PLAYER_HTML,
+        company_name=row["company_name"],
+        video_url=row["video_url"],
+        mime_type=_guess_video_mime(row["video_url"]),
+        token=token,
+    ), 200
+
+
+@app.route("/watch_progress", methods=["POST"])
+def watch_progress():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return _error("invalid JSON body", 400)
+
+    token = str(data.get("token") or "").strip()
+    if not token:
+        return _error("token is required", 400)
+
+    raw_seconds = data.get("seconds")
+    try:
+        seconds = float(raw_seconds)
+    except (TypeError, ValueError):
+        return _error("seconds must be a number", 400)
+
+    if not (seconds == seconds) or seconds in (float("inf"), float("-inf")) or seconds < 0:
+        return _error("seconds must be a finite non-negative number", 400)
+
+    max_seconds = 24 * 3600
+    if seconds > max_seconds:
+        seconds = float(max_seconds)
+
+    db = get_db()
+    row = query_one(db, "SELECT id FROM companies WHERE link_token = %s", (token,))
+    if row is None:
+        return _error("link invalid or unknown", 404)
+
+    if seconds <= 5:
+        return jsonify({"status": "ignored", "recorded": False}), 200
+
+    seconds_int = int(round(seconds))
+    with db.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE companies
+            SET video_opened = GREATEST(video_opened, %s),
+                updated_at = NOW()
+            WHERE link_token = %s
+            RETURNING video_opened
+            """,
+            (seconds_int, token),
+        )
+        updated_row = cur.fetchone()
+    db.commit()
+    stored_seconds = updated_row[0] if updated_row else seconds_int
+    return jsonify({"status": "ok", "recorded": True, "video_opened": stored_seconds}), 200
 # wait for PostgreSQL, then create uploads/ and the tables as soon as the module is loaded
 init_db()
 
@@ -567,3 +736,4 @@ if __name__ == "__main__":
     host = os.environ.get("FLASK_HOST", "0.0.0.0")
     port = int(os.environ.get("FLASK_PORT", "8000"))
     app.run(host=host, port=port, threaded=True)
+    

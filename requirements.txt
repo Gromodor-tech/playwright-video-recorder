@@ -6,3 +6,5 @@ lxml
 python-dotenv
 pytest
 browser-use
+flask>=3.0.0
+mod-wsgi

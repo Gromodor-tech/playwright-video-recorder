@@ -4,4 +4,9 @@ __pycache__/
 *$py.class
 .pytest_cache/
 checkout_screenshots/
-results*.json
+results*.json.chrome-profile/
+address_videos/_tmp_rec/
+debug/
+debug_rupp/
+debug_schmuck/
+qwfv.zip

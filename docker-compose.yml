@@ -6,11 +6,14 @@ x-app-environment: &app-environment
   DB_PASSWORD: ${DB_PASSWORD:-video_pass}
   DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
   DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-chat}
+  VIDEO_LINK_SECRET: ${VIDEO_LINK_SECRET:-}
+  VIDEO_BASE_URL: ${VIDEO_BASE_URL:-http://localhost:8000}
 
 services:
   web:
     build: .
     image: video-service
+    restart: unless-stopped
     ports:
       - "8000:80"
     volumes:
@@ -36,7 +39,7 @@ services:
     depends_on:
       db:
         condition: service_healthy
-    restart: on-failure
+    restart: unless-stopped
 
   enrich:
     build: .
@@ -50,6 +53,9 @@ services:
 
   db:
     image: postgres:16
+    restart: unless-stopped
+    ports:
+      - "5432:5432"
     environment:
       POSTGRES_DB: ${DB_NAME:-videos}
       POSTGRES_USER: ${DB_USER:-video_user}

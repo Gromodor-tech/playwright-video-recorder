@@ -46,7 +46,7 @@ def fetch_companies(company: str | None, limit: int | None) -> list[dict[str, An
     sql = (
         "SELECT c.* FROM companies c "
         "LEFT JOIN videos v ON v.company_name = c.company_name "
-        "WHERE (v.company_name IS NULL OR COALESCE(BTRIM(v.video_url), '') = '')"
+        "WHERE (v.company_name IS NULL OR COALESCE(BTRIM(v.video_url), '') = '') AND COALESCE(c.status, 0) NOT IN (4, 5)"
     )
     params: list[Any] = []
     if company:
@@ -284,6 +284,22 @@ async def close_runtime(rt: Runtime | None) -> None:
             pass
 
 
+async def wait_for_user(prompt: str) -> str:
+    return (await asyncio.to_thread(input, prompt)).strip().lower()
+
+
+def pick_active_page(rt: Runtime, fallback_url: str) -> Any:
+    for candidate in reversed(rt.context.pages):
+        if candidate.is_closed():
+            continue
+        if fallback_url and mca.host_matches(candidate.url, fallback_url):
+            return candidate
+    for candidate in reversed(rt.context.pages):
+        if not candidate.is_closed():
+            return candidate
+    return None
+
+
 async def reach_checkout(rt: Runtime, url: str, args: argparse.Namespace) -> tuple[Any | None, str, dict[str, Any]]:
     from browser_use import Agent
 
@@ -292,14 +308,27 @@ async def reach_checkout(rt: Runtime, url: str, args: argparse.Namespace) -> tup
     mca.CF_403_HEADER_HOSTS.clear()
     mca.ALIAS_HOSTS.clear()
 
-    await rt.context.clear_cookies()
+    if not args.keep_cookies:
+        await rt.context.clear_cookies()
+
     page = rt.context.pages[0] if rt.context.pages else await rt.context.new_page()
     try:
-        await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        if not mca.host_matches(page.url, url):
+            await page.goto(url, wait_until="domcontentloaded", timeout=30000)
     except Exception as exc:
         if any(marker in str(exc) for marker in mca.FATAL_NAV_ERRORS):
-            return None, "unreachable", {}
+            if not args.manual_assist:
+                return None, "unreachable", {}
     mca.register_alias(page.url)
+
+    if args.pre_login:
+        ans = await wait_for_user(
+            "  [manual pre-login] Войди в аккаунт / пройди барьер в браузере и нажми Enter (или 's' для skip): "
+        )
+        if ans == "s":
+            return None, "skipped_by_user", {}
+        page = pick_active_page(rt, url) or page
+        mca.register_alias(page.url)
 
     detection = await mca.detect_cloudflare_and_platform(rt.cdp_url, url)
     for _ in range(3):
@@ -307,7 +336,7 @@ async def reach_checkout(rt: Runtime, url: str, args: argparse.Namespace) -> tup
             break
         await asyncio.sleep(3)
         detection = await mca.detect_cloudflare_and_platform(rt.cdp_url, url)
-    if detection["page"]:
+    if detection["page"] and not args.manual_assist:
         return None, "blocked_cloudflare", {}
 
     agent = Agent(task=mca.build_task_prompt(url), llm=rt.llm, browser=rt.bu_browser, tools=rt.tools)
@@ -317,7 +346,26 @@ async def reach_checkout(rt: Runtime, url: str, args: argparse.Namespace) -> tup
     mca.register_alias(final_url or "")
 
     cart = await mca.read_magento_cart_over_cdp(rt.cdp_url, url)
-    if not cart.get("in_cart"):
+    checkout = None
+    for candidate in rt.context.pages:
+        if candidate.is_closed() or not mca.host_matches(candidate.url, url):
+            continue
+        if any(key in candidate.url.lower() for key in mca.CHECKOUT_KEYWORDS):
+            checkout = candidate
+
+    if checkout is None and args.manual_assist:
+        print("  [manual assist] Агент не дошёл до чекаута — можно залогиниться/дойти до формы адреса вручную.")
+        ans = await wait_for_user(
+            "  Когда страница чекаута / формы адреса готова в браузере, нажми Enter (или 's' для skip): "
+        )
+        if ans == "s":
+            return None, "skipped_by_user", cart
+        checkout = pick_active_page(rt, url)
+        if checkout is not None:
+            mca.register_alias(checkout.url)
+            return checkout, "manual_checkout_reached", cart
+
+    if not cart.get("in_cart") and not args.manual_assist:
         detection = await mca.detect_cloudflare_and_platform(rt.cdp_url, url)
         platform = detection.get("platform")
         if detection["page"] or detection["header_403"]:
@@ -326,12 +374,6 @@ async def reach_checkout(rt: Runtime, url: str, args: argparse.Namespace) -> tup
             return None, "platform_mismatch", cart
         return None, "cart_not_verified", cart
 
-    checkout = None
-    for candidate in rt.context.pages:
-        if candidate.is_closed() or not mca.host_matches(candidate.url, url):
-            continue
-        if any(key in candidate.url.lower() for key in mca.CHECKOUT_KEYWORDS):
-            checkout = candidate
     if checkout is None:
         return None, "checkout_not_reached", cart
     return checkout, "checkout_reached", cart
@@ -393,9 +435,20 @@ async def process_company(row: dict[str, Any], args: argparse.Namespace, get_run
             return result
 
         await page.bring_to_front()
+        if await ae.wait_for_field(page, "postcode", timeout=30) is None and args.manual_assist:
+            ans = await wait_for_user(
+                "  [manual assist] Поле индекса пока не видно — открой форму адреса и нажми Enter (или 's' для skip): "
+            )
+            if ans == "s":
+                result["run_status"] = "skipped_by_user"
+                return result
+            page = pick_active_page(rt, url) or page
+            await page.bring_to_front()
+
         if await ae.wait_for_field(page, "postcode", timeout=30) is None:
             result["run_status"] = "address_form_not_visible"
             return result
+
         postcode_field = await ae.find_field(page, "postcode")
         await postcode_field.scroll_into_view_if_needed()
 
@@ -489,10 +542,13 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--profile-dir", default=env("QWFV_PROFILE_DIR", ".chrome-profile"))
     parser.add_argument("--fresh-profile", action="store_true", help="delete the Chrome profile before starting")
+    parser.add_argument("--manual-assist", action="store_true", help="pause for manual login/checkout if agent stops")
+    parser.add_argument("--pre-login", action="store_true", help="pause before agent starts so you can log in first")
+    parser.add_argument("--keep-cookies", action="store_true", help="do not clear cookies between sites")
     parser.add_argument("--server", default=env("QWFV_SERVER", "http://127.0.0.1:8000"))
     parser.add_argument("--video-dir", default=env("QWFV_VIDEO_DIR", "address_videos"))
-    parser.add_argument("--width", type=int, default=int(env("QWFV_WIDTH", "1280")))
-    parser.add_argument("--height", type=int, default=int(env("QWFV_HEIGHT", "720")))
+    parser.add_argument("--width", type=int, default=int(env("QWFV_WIDTH", "1920")))
+    parser.add_argument("--height", type=int, default=int(env("QWFV_HEIGHT", "1080")))
     parser.add_argument("--stop-on-first", action="store_true", help="stop after the first uploaded video")
     parser.add_argument("--output", default=env("QWFV_OUTPUT", "address_results.json"))
     parser.add_argument("--cdp-port", type=int, default=int(env("QWFV_CDP_PORT", "9222")))
@@ -576,5 +632,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
-
